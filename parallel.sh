@@ -73,7 +73,7 @@ while true; do
   if $ALL_DONE; then
     echo "DONE"
     echo "$(date): Sending termination signal to aggregator."
-    curl -X POST http://localhost:${port}/terminate
+    curl -X POST http://localhost:${PORT}/terminate
     if [ $? -eq 0 ]; then
       echo "$(date): Termination signal sent successfully."
     else

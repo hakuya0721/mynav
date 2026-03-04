@@ -6,6 +6,7 @@ import numpy as np
 import cv2
 import ast
 import concurrent.futures
+from collections import deque
 
 from simWrapper import PolarAction
 from utils import *
@@ -75,6 +76,16 @@ class VLMNavAgent(Agent):
         if self.step_ndx == 0:
             self.init_pos = agent_state.position
 
+        # --- Multi-frame history (current + up to 2 previous RGB frames) ---
+        # Keep newest at index 0: [cur, prev1, prev2]
+        self.rgb_hist.appendleft(obs['color_sensor'])
+        prev1 = self.rgb_hist[1] if len(self.rgb_hist) > 1 else None
+        prev2 = self.rgb_hist[2] if len(self.rgb_hist) > 2 else None
+        obs['prev_color_sensor'] = prev1
+        obs['prev2_color_sensor'] = prev2
+        # For VLM input: [prev2, prev1, cur] (None filtered)
+        obs['hist_color_sensors'] = [img for img in (prev2, prev1, obs['color_sensor']) if img is not None]
+
         agent_action, metadata = self._choose_action(obs)  # 做完了所有事情
         metadata['step_metadata'].update(self.cfg)
 
@@ -111,6 +122,7 @@ class VLMNavAgent(Agent):
         self.init_pos = None
         self.turned = -self.cfg['turn_around_cooldown']
         self.actionVLM.reset()
+        self.rgb_hist = deque(maxlen=3)  # [cur, prev1, prev2]
 
     def _construct_prompt(self, **kwargs):
         raise NotImplementedError
@@ -723,6 +735,7 @@ class WMNavAgent(VLMNavAgent):
         self.PlanVLM.reset()
         self.PredictVLM.reset()
         self.GoalVLM.reset()
+        self.rgb_hist = deque(maxlen=3)  # [cur, prev1, prev2]
 
     def _initialize_vlms(self, cfg: dict):
         vlm_cls = globals()[cfg['model_cls']]
@@ -1076,7 +1089,7 @@ class WMNavAgent(VLMNavAgent):
     def get_spend(self):
         return self.ActionVLM.get_spend()  + self.PlanVLM.get_spend() + self.PredictVLM.get_spend() + self.GoalVLM.get_spend()
 
-    def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str):
+    def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str, prompt_images=None):
         """
         Prompting component of BASEV2. Constructs the textual prompt and calls the action model.
         Parses the response for the chosen action number.
@@ -1084,7 +1097,13 @@ class WMNavAgent(VLMNavAgent):
         prompt_type = 'action'
         action_prompt = self._construct_prompt(goal, prompt_type, subtask, num_actions=len(a_final))
 
-        prompt_images = [images['color_sensor']]
+        # Use multi-frame context if provided; otherwise fall back to the current frame.
+        if prompt_images is None:
+            prompt_images = [images['color_sensor']]
+        else:
+            prompt_images = [im for im in prompt_images if im is not None]
+            if len(prompt_images) == 0:
+                prompt_images = [images['color_sensor']]
         if 'goal_image' in images:
             prompt_images.append(images['goal_image'])
 
@@ -1103,7 +1122,6 @@ class WMNavAgent(VLMNavAgent):
             logging_data['ACTION_RESPONSE'] = response
 
         return step_metadata, logging_data, response
-
     def _goal_module(self, goal_image: np.array, a_goal, goal):
         """Determines if the agent should stop."""
         location_prompt = self._construct_prompt(goal, 'goal', num_actions=len(a_goal))
@@ -1118,8 +1136,13 @@ class WMNavAgent(VLMNavAgent):
         return number, location_response
 
     def _get_goal_position(self, action_goal, idx, agent_state):
+        """Given a_goal dict {(r,theta)->action_id}, pick the (r,theta) for idx and return its global position + a small goal mask."""
         r = None
         theta = None
+
+        if action_goal is None:
+            logging.warning("action_goal is None in _get_goal_position.")
+            return None, None
 
         for key, value in action_goal.items():
             if value == idx:
@@ -1127,7 +1150,9 @@ class WMNavAgent(VLMNavAgent):
                 break
 
         if r is None or theta is None:
-            logging.warning(f"Goal index {idx} not found in action_goal (len={len(action_goal) if action_goal is not None else 'None'}).")
+            logging.warning(
+                f"Goal index {idx} not found in action_goal (len={len(action_goal) if action_goal is not None else 'None'}). "
+            )
             return None, None
 
         agent_coords = self._global_to_grid(agent_state.position)
@@ -1151,16 +1176,24 @@ class WMNavAgent(VLMNavAgent):
     def _choose_action(self, obs: dict):
         agent_state = obs['agent_state']
         goal = obs['goal']
+
         goal_number = None
         location_response = None
-        a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, [obs['color_sensor']], goal)
+
+        # Multi-frame context for VLM calls (chronological order, last = current)
+        prompt_images = obs.get('hist_color_sensors') or [obs['color_sensor']]
+        prompt_images = [im for im in prompt_images if im is not None]
+        if len(prompt_images) == 0:
+            prompt_images = [obs['color_sensor']]
+
+        a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, prompt_images, goal)
 
         goal_image = candidate_images['color_sensor'].copy()
         if a_goal is not None:
             goal_number, location_response = self._goal_module(goal_image, a_goal, goal)
             images['goal_image'] = goal_image
             if a_goal and goal_number is not None and goal_number != 0 and goal_number in a_goal.values():
-                goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)
+                goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)  # get goal position and update goal mask
                 if goal_position is not None:
                     self.goal_position.append(goal_position)
             else:
@@ -1180,7 +1213,9 @@ class WMNavAgent(VLMNavAgent):
                 step_metadata['action_number'] = goal_number
                 a_final = a_goal
             else:
-                step_metadata, logging_data, _ = self._prompting(goal, a_final, images, step_metadata, obs['subtask'])
+                step_metadata, logging_data, _ = self._prompting(
+                    goal, a_final, images, step_metadata, obs['subtask'], prompt_images=prompt_images
+                )
             agent_action = self._action_number_to_polar(step_metadata['action_number'], list(a_final))
         if a_goal is not None:
             logging_data['LOCATOR_RESPONSE'] = location_response
@@ -1192,7 +1227,6 @@ class WMNavAgent(VLMNavAgent):
             'step': self.step_ndx
         }
         return agent_action, metadata
-
     def _eval_response(self, response: str):
         """Converts the VLM response string into a dictionary, if possible"""
         import re

@@ -213,9 +213,18 @@ class Env:
                 path += '_ERROR'
             os.makedirs(path, exist_ok=True)
             for name, im in images.items():
-                if im is not None:
-                    im = Image.fromarray(im[:, :, 0:3], mode='RGB')
-                    im.save(f'{path}/{name}.png')
+                # Some agent variants may return a list of images (e.g., multi-frame prompts).
+                # For logging, pick the latest frame.
+                if isinstance(im, list):
+                    if len(im) == 0:
+                        continue
+                    im = im[-1]
+                if im is None:
+                    continue
+                if getattr(im, 'ndim', 0) == 3 and im.shape[-1] == 4:
+                    im = im[:, :, :3]
+                Image.fromarray(im.astype(np.uint8), mode='RGB').save(f'{path}/{name}.png')
+
             with open(f'{path}/details.txt', 'w') as file:
                 if step_metadata['success']:
                     for k, v in logging_data.items():
