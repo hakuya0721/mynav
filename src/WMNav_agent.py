@@ -1118,10 +1118,17 @@ class WMNavAgent(VLMNavAgent):
         return number, location_response
 
     def _get_goal_position(self, action_goal, idx, agent_state):
+        r = None
+        theta = None
+
         for key, value in action_goal.items():
             if value == idx:
                 r, theta = key
                 break
+
+        if r is None or theta is None:
+            logging.warning(f"Goal index {idx} not found in action_goal (len={len(action_goal) if action_goal is not None else 'None'}).")
+            return None, None
 
         agent_coords = self._global_to_grid(agent_state.position)
 
@@ -1129,8 +1136,7 @@ class WMNavAgent(VLMNavAgent):
         global_goal = local_to_global(agent_state.position, agent_state.rotation, local_goal)
         point = self._global_to_grid(global_goal)
 
-        # get top down radius
-        radius = 1  # real radius (m)
+        radius = 1
         local_radius = np.array([0, 0, -radius])
         global_radius = local_to_global(agent_state.position, agent_state.rotation, local_radius)
         radius_point = self._global_to_grid(global_radius)
@@ -1145,16 +1151,20 @@ class WMNavAgent(VLMNavAgent):
     def _choose_action(self, obs: dict):
         agent_state = obs['agent_state']
         goal = obs['goal']
-
+        goal_number = None
+        location_response = None
         a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, [obs['color_sensor']], goal)
 
         goal_image = candidate_images['color_sensor'].copy()
         if a_goal is not None:
             goal_number, location_response = self._goal_module(goal_image, a_goal, goal)
             images['goal_image'] = goal_image
-            if goal_number is not None and goal_number != 0:
-                goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)  # get goal position and update goal mask
-                self.goal_position.append(goal_position)
+            if a_goal and goal_number is not None and goal_number != 0 and goal_number in a_goal.values():
+                goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)
+                if goal_position is not None:
+                    self.goal_position.append(goal_position)
+            else:
+                goal_number = None
 
         step_metadata['object'] = goal
 

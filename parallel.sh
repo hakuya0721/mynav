@@ -1,19 +1,19 @@
 #!/bin/bash
 
 # Configuration Variables
-ROOT_DIR=/file_system/vepfs/algorithm/dujun.nie/code/WMNav/
-CONDA_PATH=/file_system/vepfs/algorithm/dujun.nie/miniconda3/etc/profile.d/conda.sh
-NUM_GPU=5
-INSTANCES=50
-NUM_EPISODES_PER_INSTANCE=40
+ROOT_DIR=/home/lpm/WMNavigation
+CONDA_PATH=/home/lpm/miniconda3/etc/profile.d/conda.sh
+NUM_GPU=1
+INSTANCES=40
+NUM_EPISODES_PER_INSTANCE=25
 MAX_STEPS_PER_EPISODE=40
 TASK="ObjectNav"
-DATASET="hm3d_v0.1"
+DATASET="hm3d_v0.2"
 CFG="WMNav"
-NAME="wmnav-qwen2_5vl-7B-hm3dv1"
+NAME="wmnav-qwen2_5vl-7B-hm3dv2"
 PROJECT_NAME="WMNav"
 VENV_NAME="wmnav" # Name of the conda environment
-GPU_LIST=(3 4 5 6 7) # List of GPU IDs to use
+GPU_LIST=(1) # List of GPU IDs to use
 SLEEP_INTERVAL=200
 LOG_FREQ=1
 PORT=2000

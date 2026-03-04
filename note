@@ -1,0 +1,11 @@
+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
+
+vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+  --host 0.0.0.0 --port 8000 \
+  --dtype bfloat16 \
+  --trust-remote-code \
+  --tensor-parallel-size 1 \
+  --limit-mm-per-prompt '{"image":5,"video":5}'
+
+
+ export HF_ENDPOINT=https://hf-mirror.com
