@@ -213,18 +213,9 @@ class Env:
                 path += '_ERROR'
             os.makedirs(path, exist_ok=True)
             for name, im in images.items():
-                # Some agent variants may return a list of images (e.g., multi-frame prompts).
-                # For logging, pick the latest frame.
-                if isinstance(im, list):
-                    if len(im) == 0:
-                        continue
-                    im = im[-1]
-                if im is None:
-                    continue
-                if getattr(im, 'ndim', 0) == 3 and im.shape[-1] == 4:
-                    im = im[:, :, :3]
-                Image.fromarray(im.astype(np.uint8), mode='RGB').save(f'{path}/{name}.png')
-
+                if im is not None:
+                    im = Image.fromarray(im[:, :, 0:3], mode='RGB')
+                    im.save(f'{path}/{name}.png')
             with open(f'{path}/details.txt', 'w') as file:
                 if step_metadata['success']:
                     for k, v in logging_data.items():
@@ -394,6 +385,7 @@ class WMNavEnv(Env):
         obs['goal'] = self.current_episode['object']  # 目标的类别，最短距离，目标位置，所有可到点
         obs['subtask'] = subtask  # 子目标
         obs['goal_flag'] = goal_flag  # 是否发现目标
+        obs['goal_reason'] = goal_reason  # 当前方向选择的原因，供memory bank检索使用
         agent_state = obs['agent_state']
         self.agent_distance_traveled += np.linalg.norm(agent_state.position - self.prev_agent_position)
         self.prev_agent_position = agent_state.position

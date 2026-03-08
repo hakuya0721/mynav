@@ -6,11 +6,102 @@ import numpy as np
 import cv2
 import ast
 import concurrent.futures
-from collections import deque
 
 from simWrapper import PolarAction
 from utils import *
 from api import *
+
+
+class SimpleMemoryBank:
+    """A lightweight goal-conditioned episodic memory bank for quick ablations."""
+
+    def __init__(self, max_size: int = 200, skip_recent: int = 3, topk: int = 3):
+        self.max_size = max_size
+        self.skip_recent = skip_recent
+        self.topk = topk
+        self.items = []
+
+    def reset(self):
+        self.items = []
+
+    @staticmethod
+    def _tokenize(text):
+        if text is None:
+            return set()
+        cleaned = ''.join(ch.lower() if ch.isalnum() else ' ' for ch in str(text))
+        return {tok for tok in cleaned.split() if len(tok) > 1}
+
+    def add(self, item: dict):
+        if item is None:
+            return
+        self.items.append(item)
+        if len(self.items) > self.max_size:
+            self.items = self.items[-self.max_size:]
+
+    def retrieve(self, goal: str, subtask: str, current_step: int, current_position=None):
+        goal_tokens = self._tokenize(goal)
+        query_tokens = goal_tokens | self._tokenize(subtask)
+        scored = []
+
+        for mem in self.items:
+            if mem.get('step', -10) >= current_step - self.skip_recent:
+                continue
+
+            score = 0.0
+            mem_tokens = mem.get('tokens', set())
+            score += 2.0 * len(goal_tokens & mem_tokens)
+            score += 1.0 * len(query_tokens & mem_tokens)
+
+            if mem.get('goal_flag', False):
+                score += 1.5
+            if mem.get('found_goal', False):
+                score += 3.0
+            if mem.get('action_number', -1) == 0:
+                score -= 0.5
+
+            if current_position is not None and mem.get('position') is not None:
+                try:
+                    dist = float(np.linalg.norm(np.array(current_position) - np.array(mem['position'])))
+                    score += min(dist, 5.0) * 0.15
+                except Exception:
+                    pass
+
+            if score > 0:
+                scored.append((score, mem))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [m for _, m in scored[:self.topk]]
+
+    def format_for_prompt(self, memories):
+        if not memories:
+            return ''
+
+        lines = [
+            'Relevant past memories from this episode:',
+            'Use them only as supporting evidence. Prioritize the current image if there is a conflict.'
+        ]
+        for idx, mem in enumerate(memories, 1):
+            parts = [f'Memory {idx}: step {mem.get("step", -1)}']
+
+            subtask = mem.get('subtask', '{}')
+            if subtask and subtask != '{}':
+                parts.append(f'subtask={subtask}')
+
+            reason = mem.get('reason', '')
+            if reason:
+                parts.append(f'hint={reason}')
+
+            if mem.get('goal_flag', False):
+                parts.append('the target may have been visible in that view')
+
+            action_number = mem.get('action_number', None)
+            if action_number is not None and action_number != -10:
+                parts.append(f'chosen_action={action_number}')
+
+            lines.append('- ' + '; '.join(parts))
+
+        return '\n'.join(lines)
+
 
 class Agent:
     def __init__(self, cfg: dict):
@@ -76,16 +167,6 @@ class VLMNavAgent(Agent):
         if self.step_ndx == 0:
             self.init_pos = agent_state.position
 
-        # --- Multi-frame history (current + up to 2 previous RGB frames) ---
-        # Keep newest at index 0: [cur, prev1, prev2]
-        self.rgb_hist.appendleft(obs['color_sensor'])
-        prev1 = self.rgb_hist[1] if len(self.rgb_hist) > 1 else None
-        prev2 = self.rgb_hist[2] if len(self.rgb_hist) > 2 else None
-        obs['prev_color_sensor'] = prev1
-        obs['prev2_color_sensor'] = prev2
-        # For VLM input: [prev2, prev1, cur] (None filtered)
-        obs['hist_color_sensors'] = [img for img in (prev2, prev1, obs['color_sensor']) if img is not None]
-
         agent_action, metadata = self._choose_action(obs)  # 做完了所有事情
         metadata['step_metadata'].update(self.cfg)
 
@@ -122,7 +203,6 @@ class VLMNavAgent(Agent):
         self.init_pos = None
         self.turned = -self.cfg['turn_around_cooldown']
         self.actionVLM.reset()
-        self.rgb_hist = deque(maxlen=3)  # [cur, prev1, prev2]
 
     def _construct_prompt(self, **kwargs):
         raise NotImplementedError
@@ -731,11 +811,14 @@ class WMNavAgent(VLMNavAgent):
         self.step_ndx = 0
         self.init_pos = None
         self.turned = -self.cfg['turn_around_cooldown']
+        self.memory_bank = SimpleMemoryBank(max_size=self.cfg.get('memory_bank_size', 200),
+                                            skip_recent=self.cfg.get('memory_skip_recent', 3),
+                                            topk=self.cfg.get('memory_topk', 3))
+        self.last_retrieved_memories = []
         self.ActionVLM.reset()
         self.PlanVLM.reset()
         self.PredictVLM.reset()
         self.GoalVLM.reset()
-        self.rgb_hist = deque(maxlen=3)  # [cur, prev1, prev2]
 
     def _initialize_vlms(self, cfg: dict):
         vlm_cls = globals()[cfg['model_cls']]
@@ -1089,7 +1172,45 @@ class WMNavAgent(VLMNavAgent):
     def get_spend(self):
         return self.ActionVLM.get_spend()  + self.PlanVLM.get_spend() + self.PredictVLM.get_spend() + self.GoalVLM.get_spend()
 
-    def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str, prompt_images=None):
+    def _build_memory_item(self, obs: dict, step_metadata: dict, found_goal: bool=False):
+        agent_state = obs.get('agent_state')
+        position = None
+        if agent_state is not None:
+            position = [float(agent_state.position[0]), float(agent_state.position[2])]
+
+        subtask = obs.get('subtask', '{}')
+        reason = obs.get('goal_reason', '')
+        goal = obs.get('goal', '')
+        tokens = self.memory_bank._tokenize(goal) | self.memory_bank._tokenize(subtask) | self.memory_bank._tokenize(reason)
+
+        return {
+            'step': self.step_ndx,
+            'goal': goal,
+            'subtask': subtask,
+            'reason': reason,
+            'goal_flag': bool(obs.get('goal_flag', False)),
+            'found_goal': bool(found_goal),
+            'action_number': step_metadata.get('action_number', -10),
+            'position': position,
+            'tokens': tokens,
+        }
+
+    def _get_memory_context(self, obs: dict):
+        agent_state = obs.get('agent_state')
+        current_position = None
+        if agent_state is not None:
+            current_position = [float(agent_state.position[0]), float(agent_state.position[2])]
+
+        retrieved = self.memory_bank.retrieve(
+            goal=obs.get('goal', ''),
+            subtask=obs.get('subtask', '{}'),
+            current_step=self.step_ndx,
+            current_position=current_position,
+        )
+        self.last_retrieved_memories = retrieved
+        return self.memory_bank.format_for_prompt(retrieved)
+
+    def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str, obs: dict=None):
         """
         Prompting component of BASEV2. Constructs the textual prompt and calls the action model.
         Parses the response for the chosen action number.
@@ -1097,13 +1218,13 @@ class WMNavAgent(VLMNavAgent):
         prompt_type = 'action'
         action_prompt = self._construct_prompt(goal, prompt_type, subtask, num_actions=len(a_final))
 
-        # Use multi-frame context if provided; otherwise fall back to the current frame.
-        if prompt_images is None:
-            prompt_images = [images['color_sensor']]
-        else:
-            prompt_images = [im for im in prompt_images if im is not None]
-            if len(prompt_images) == 0:
-                prompt_images = [images['color_sensor']]
+        memory_context = ''
+        if obs is not None:
+            memory_context = self._get_memory_context(obs)
+            if memory_context:
+                action_prompt = action_prompt + "\n\n" + memory_context
+
+        prompt_images = [images['color_sensor']]
         if 'goal_image' in images:
             prompt_images.append(images['goal_image'])
 
@@ -1120,8 +1241,10 @@ class WMNavAgent(VLMNavAgent):
             logging_data['ACTION_NUMBER'] = step_metadata.get('action_number')
             logging_data['ACTION_PROMPT'] = action_prompt
             logging_data['ACTION_RESPONSE'] = response
+            logging_data['MEMORY_RETRIEVAL'] = memory_context
 
         return step_metadata, logging_data, response
+
     def _goal_module(self, goal_image: np.array, a_goal, goal):
         """Determines if the agent should stop."""
         location_prompt = self._construct_prompt(goal, 'goal', num_actions=len(a_goal))
@@ -1136,24 +1259,10 @@ class WMNavAgent(VLMNavAgent):
         return number, location_response
 
     def _get_goal_position(self, action_goal, idx, agent_state):
-        """Given a_goal dict {(r,theta)->action_id}, pick the (r,theta) for idx and return its global position + a small goal mask."""
-        r = None
-        theta = None
-
-        if action_goal is None:
-            logging.warning("action_goal is None in _get_goal_position.")
-            return None, None
-
         for key, value in action_goal.items():
             if value == idx:
                 r, theta = key
                 break
-
-        if r is None or theta is None:
-            logging.warning(
-                f"Goal index {idx} not found in action_goal (len={len(action_goal) if action_goal is not None else 'None'}). "
-            )
-            return None, None
 
         agent_coords = self._global_to_grid(agent_state.position)
 
@@ -1161,7 +1270,8 @@ class WMNavAgent(VLMNavAgent):
         global_goal = local_to_global(agent_state.position, agent_state.rotation, local_goal)
         point = self._global_to_grid(global_goal)
 
-        radius = 1
+        # get top down radius
+        radius = 1  # real radius (m)
         local_radius = np.array([0, 0, -radius])
         global_radius = local_to_global(agent_state.position, agent_state.rotation, local_radius)
         radius_point = self._global_to_grid(global_radius)
@@ -1177,27 +1287,15 @@ class WMNavAgent(VLMNavAgent):
         agent_state = obs['agent_state']
         goal = obs['goal']
 
-        goal_number = None
-        location_response = None
-
-        # Multi-frame context for VLM calls (chronological order, last = current)
-        prompt_images = obs.get('hist_color_sensors') or [obs['color_sensor']]
-        prompt_images = [im for im in prompt_images if im is not None]
-        if len(prompt_images) == 0:
-            prompt_images = [obs['color_sensor']]
-
-        a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, prompt_images, goal)
+        a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, [obs['color_sensor']], goal)
 
         goal_image = candidate_images['color_sensor'].copy()
         if a_goal is not None:
             goal_number, location_response = self._goal_module(goal_image, a_goal, goal)
             images['goal_image'] = goal_image
-            if a_goal and goal_number is not None and goal_number != 0 and goal_number in a_goal.values():
+            if goal_number is not None and goal_number != 0:
                 goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)  # get goal position and update goal mask
-                if goal_position is not None:
-                    self.goal_position.append(goal_position)
-            else:
-                goal_number = None
+                self.goal_position.append(goal_position)
 
         step_metadata['object'] = goal
 
@@ -1213,12 +1311,17 @@ class WMNavAgent(VLMNavAgent):
                 step_metadata['action_number'] = goal_number
                 a_final = a_goal
             else:
-                step_metadata, logging_data, _ = self._prompting(
-                    goal, a_final, images, step_metadata, obs['subtask'], prompt_images=prompt_images
-                )
+                step_metadata, logging_data, _ = self._prompting(goal, a_final, images, step_metadata, obs['subtask'], obs=obs)
             agent_action = self._action_number_to_polar(step_metadata['action_number'], list(a_final))
         if a_goal is not None:
             logging_data['LOCATOR_RESPONSE'] = location_response
+
+        found_goal = bool(a_goal is not None and goal_number is not None and goal_number != 0)
+        try:
+            self.memory_bank.add(self._build_memory_item(obs, step_metadata, found_goal=found_goal))
+        except Exception as e:
+            logging.error(f'Failed to add memory item: {e}')
+
         metadata = {
             'step_metadata': step_metadata,
             'logging_data': logging_data,
@@ -1227,6 +1330,7 @@ class WMNavAgent(VLMNavAgent):
             'step': self.step_ndx
         }
         return agent_action, metadata
+
     def _eval_response(self, response: str):
         """Converts the VLM response string into a dictionary, if possible"""
         import re
