@@ -385,7 +385,7 @@ class WMNavEnv(Env):
         obs['goal'] = self.current_episode['object']  # 目标的类别，最短距离，目标位置，所有可到点
         obs['subtask'] = subtask  # 子目标
         obs['goal_flag'] = goal_flag  # 是否发现目标
-        obs['goal_reason'] = goal_reason  # 当前方向选择的原因，供memory bank检索使用
+        obs['goal_reason'] = goal_reason
         agent_state = obs['agent_state']
         self.agent_distance_traveled += np.linalg.norm(agent_state.position - self.prev_agent_position)
         self.prev_agent_position = agent_state.position
