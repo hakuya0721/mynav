@@ -170,6 +170,7 @@ class Env:
         Sends a request to the aggregator server if parallel is set to True.
         """
         self.df.to_pickle(os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/df_results.pkl'))
+        self._write_episode_summary()
         self.simWrapper.reset()
         self.agent.reset()
         if self.cfg['parallel']:
@@ -220,6 +221,41 @@ class Env:
                 if step_metadata['success']:
                     for k, v in logging_data.items():
                         file.write(f'{k}\n{v}\n\n')
+
+    def _write_episode_summary(self):
+        try:
+            base_path = os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}')
+            summary_path = os.path.join(base_path, 'episode_summary.txt')
+            lines = []
+            lines.append(f'EPISODE_ID\n{self.curr_run_name}\n')
+            lines.append(f'GOAL\n{self.current_episode["object"]}\n')
+            lines.append(f'SUCCESS\n{self.wandb_log_data.get("goal_reached")}\n')
+            lines.append(f'TOTAL_STEPS\n{len(self.df)}\n')
+            no_action_count = 0
+            error_count = 0
+            for step_i in range(len(self.df)):
+                step_dir = os.path.join(base_path, f'step{step_i}')
+                err_dir = step_dir + '_ERROR'
+                details_path = os.path.join(step_dir, 'details.txt')
+                if not os.path.exists(details_path):
+                    details_path = os.path.join(err_dir, 'details.txt')
+                lines.append(f'===== STEP {step_i} =====\n')
+                if os.path.exists(details_path):
+                    with open(details_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read()
+                    if 'No actions projected and cannot turn around' in content:
+                        no_action_count += 1
+                    if 'Error parsing response' in content or '_ERROR' in details_path:
+                        error_count += 1
+                    lines.append(content.rstrip() + '\n\n')
+                else:
+                    lines.append('DETAILS\nMISSING\n\n')
+            lines.append(f'NO_ACTION_COUNT\n{no_action_count}\n')
+            lines.append(f'ERROR_STEP_COUNT\n{error_count}\n')
+            with open(summary_path, 'w', encoding='utf-8') as f:
+                f.write(''.join(lines))
+        except Exception as e:
+            logging.error(f'Failed to write episode summary: {e}')
 
     def _calculate_metrics(self, agent_state: habitat_sim.AgentState, agent_action: PolarAction, geodesic_path: int, max_steps: int):
         """
@@ -434,6 +470,7 @@ class WMNavEnv(Env):
         Sends a request to the aggregator server if parallel is set to True.
         """
         self.df.to_pickle(os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/df_results.pkl'))
+        self._write_episode_summary()
         self.simWrapper.reset()
         self.agent.reset()
         if self.cfg['parallel']:
