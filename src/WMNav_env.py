@@ -141,10 +141,72 @@ class Env:
             episode_ndx (int): The index of the episode to initialize.
         """
         self.step = 0
+        self.episode_ndx = episode_ndx
         self.init_pos = None
         self.df = pd.DataFrame({})
         self.agent_distance_traveled = 0
         self.prev_agent_position = None
+        self.episode_trace = []
+
+    @staticmethod
+    def _stringify_summary_value(value):
+        if isinstance(value, np.ndarray):
+            return np.array2string(value, precision=4, separator=', ')
+        if isinstance(value, (list, tuple, dict)):
+            return str(value)
+        return str(value)
+
+    def _record_episode_trace(self, step_metadata: dict, logging_data: dict):
+        trace_item = {
+            'step': int(self.step),
+            'step_metadata': {k: self._stringify_summary_value(v) for k, v in step_metadata.items()},
+            'logging_data': {k: self._stringify_summary_value(v) for k, v in logging_data.items()},
+        }
+        self.episode_trace.append(trace_item)
+
+    def _write_episode_summary(self):
+        summary_dir = os.path.join(
+            os.environ.get("LOG_DIR"),
+            'episode_summaries'
+        )
+        os.makedirs(summary_dir, exist_ok=True)
+        summary_path = os.path.join(summary_dir, f'{self.episode_ndx}.txt')
+
+        final_row = self.df.iloc[-1].to_dict() if len(self.df) > 0 else {}
+        lines = [
+            f"EPISODE {self.episode_ndx}",
+            f"RUN_NAME: {self.curr_run_name}",
+            f"GOAL: {self.current_episode.get('object', 'unknown') if hasattr(self, 'current_episode') else 'unknown'}",
+            f"SCENE: {self.simWrapper.scene_id if self.simWrapper is not None else 'unknown'}",
+            f"TOTAL_STEPS: {len(self.episode_trace)}",
+            f"GOAL_REACHED: {self.wandb_log_data.get('goal_reached', False)}",
+            f"SPL: {self.wandb_log_data.get('spl', 0)}",
+            f"AGENT_DISTANCE_TRAVELED: {self.agent_distance_traveled}",
+            f"FINAL_FINISH_STATUS: {self._stringify_summary_value(final_row.get('finish_status', 'unknown'))}",
+            f"FINAL_DISTANCE_TO_GOAL: {self._stringify_summary_value(final_row.get('distance_to_goal', 'unknown'))}",
+            f"FINAL_ACTION_NUMBER: {self._stringify_summary_value(final_row.get('action_number', 'unknown'))}",
+            "",
+            "STEP_BY_STEP_TRACE",
+            "=" * 80,
+        ]
+
+        for trace in self.episode_trace:
+            lines.append(f"STEP {trace['step']}")
+            lines.append("- Step Metadata")
+            for key, value in trace['step_metadata'].items():
+                lines.append(f"  {key}: {value}")
+            lines.append("- Model Logs")
+            for key, value in trace['logging_data'].items():
+                lines.append(f"  {key}:")
+                value_lines = str(value).splitlines() or [""]
+                for value_line in value_lines:
+                    lines.append(f"    {value_line}")
+            lines.append("-" * 80)
+
+        with open(summary_path, 'w', encoding='utf-8') as file:
+            file.write('\n'.join(lines))
+
+        return summary_path
 
     def _step_env(self, obs: dict):
         """
@@ -170,7 +232,7 @@ class Env:
         Sends a request to the aggregator server if parallel is set to True.
         """
         self.df.to_pickle(os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/df_results.pkl'))
-        self._write_episode_summary()
+        summary_path = self._write_episode_summary()
         self.simWrapper.reset()
         self.agent.reset()
         if self.cfg['parallel']:
@@ -187,6 +249,7 @@ class Env:
                 logging.error(e)
 
         logging.info(f"Success: {self.wandb_log_data['goal_reached']}")
+        logging.info(f"Episode summary saved to {summary_path}")
         logging.info('\n===================RUN COMPLETE===================\n')
         if self.cfg['log_freq'] == 1:
             create_gif(
@@ -207,6 +270,7 @@ class Env:
             logging_data (dict): General logging data.
         """
         self.df = pd.concat([self.df, pd.DataFrame([step_metadata])], ignore_index=True)
+        self._record_episode_trace(step_metadata, logging_data)
 
         if self.step % self.cfg['log_freq'] == 0 or step_metadata['success'] == 0:
             path = os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/step{self.step}')
@@ -221,41 +285,6 @@ class Env:
                 if step_metadata['success']:
                     for k, v in logging_data.items():
                         file.write(f'{k}\n{v}\n\n')
-
-    def _write_episode_summary(self):
-        try:
-            base_path = os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}')
-            summary_path = os.path.join(base_path, 'episode_summary.txt')
-            lines = []
-            lines.append(f'EPISODE_ID\n{self.curr_run_name}\n')
-            lines.append(f'GOAL\n{self.current_episode["object"]}\n')
-            lines.append(f'SUCCESS\n{self.wandb_log_data.get("goal_reached")}\n')
-            lines.append(f'TOTAL_STEPS\n{len(self.df)}\n')
-            no_action_count = 0
-            error_count = 0
-            for step_i in range(len(self.df)):
-                step_dir = os.path.join(base_path, f'step{step_i}')
-                err_dir = step_dir + '_ERROR'
-                details_path = os.path.join(step_dir, 'details.txt')
-                if not os.path.exists(details_path):
-                    details_path = os.path.join(err_dir, 'details.txt')
-                lines.append(f'===== STEP {step_i} =====\n')
-                if os.path.exists(details_path):
-                    with open(details_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                    if 'No actions projected and cannot turn around' in content:
-                        no_action_count += 1
-                    if 'Error parsing response' in content or '_ERROR' in details_path:
-                        error_count += 1
-                    lines.append(content.rstrip() + '\n\n')
-                else:
-                    lines.append('DETAILS\nMISSING\n\n')
-            lines.append(f'NO_ACTION_COUNT\n{no_action_count}\n')
-            lines.append(f'ERROR_STEP_COUNT\n{error_count}\n')
-            with open(summary_path, 'w', encoding='utf-8') as f:
-                f.write(''.join(lines))
-        except Exception as e:
-            logging.error(f'Failed to write episode summary: {e}')
 
     def _calculate_metrics(self, agent_state: habitat_sim.AgentState, agent_action: PolarAction, geodesic_path: int, max_steps: int):
         """
@@ -406,7 +435,9 @@ class WMNavEnv(Env):
         goal_rotate, goal_reason = self.agent.update_curiosity_value(explorable_value, reason)
 
         direction_image = episode_images[-12:][goal_rotate]
-        goal_flag, subtask = self.agent.make_plan(direction_image, self.previous_subtask, goal_reason, self.current_episode['object'])
+        goal_flag, subtask, planning_memory, planning_memory_summary, planning_skills = self.agent.make_plan(
+            direction_image, self.previous_subtask, goal_reason, self.current_episode['object']
+        )
         self.previous_subtask = subtask # update last subtask
         #  转向目标方向
         for j in range(min(11 - goal_rotate, 1 + goal_rotate)):
@@ -428,7 +459,13 @@ class WMNavEnv(Env):
         agent_action, metadata = self.agent.step(obs)  # 整个模型前向运行一次，返回动作和结果
         step_metadata = metadata['step_metadata']
         metadata['logging_data']['EVALUATOR_RESPONSE'] = str({'goal_rotate':goal_rotate*30, 'explorable_value': explorable_value, 'reason': reason})
-        metadata['logging_data']['PLANNING_RESPONSE'] = str({'goal_flag': goal_flag, 'subtask': subtask})
+        metadata['logging_data']['PLANNING_RESPONSE'] = str({
+            'goal_flag': goal_flag,
+            'subtask': subtask,
+            'planning_memory': planning_memory,
+            'planning_memory_summary': planning_memory_summary,
+            'planning_skills': planning_skills,
+        })
         logging_data = metadata['logging_data']
 
         images = metadata['images']
@@ -470,7 +507,7 @@ class WMNavEnv(Env):
         Sends a request to the aggregator server if parallel is set to True.
         """
         self.df.to_pickle(os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/df_results.pkl'))
-        self._write_episode_summary()
+        summary_path = self._write_episode_summary()
         self.simWrapper.reset()
         self.agent.reset()
         if self.cfg['parallel']:
@@ -487,6 +524,7 @@ class WMNavEnv(Env):
                 logging.error(e)
 
         logging.info(f"Success: {self.wandb_log_data['goal_reached']}")
+        logging.info(f"Episode summary saved to {summary_path}")
         logging.info('\n===================RUN COMPLETE===================\n')
         if self.cfg['log_freq'] == 1:
             create_gif(

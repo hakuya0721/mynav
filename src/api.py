@@ -13,17 +13,33 @@ logging.getLogger("httpx").setLevel(logging.ERROR)
 
 def encode_image(image):
     try:
-        # 将numpy数组转换回PIL图像
-        image = Image.fromarray(image[:, :, :3], mode='RGB')
-
-        # 将图像保存到字节流中
+        image = np.asarray(image)
+        if image.ndim != 3 or image.shape[2] < 3:
+            raise ValueError(f"Expected image with shape [H, W, C>=3], got {image.shape}")
+        image = np.ascontiguousarray(image[:, :, :3].astype(np.uint8))
+        image = Image.fromarray(image, mode='RGB')
         buffered = io.BytesIO()
         image.save(buffered, format="PNG")
-
-        # 将字节流编码为Base64
         return base64.b64encode(buffered.getvalue()).decode('utf-8')
     except Exception as e:
         raise RuntimeError(f"Failed to convert image to base64: {e}")
+
+
+def build_multimodal_content(images: list[np.array], text_prompt: str, qwen_style: bool = False):
+    content = [{"type": "text", "text": text_prompt}]
+    for image in images:
+        base64_image = encode_image(image)
+        if qwen_style:
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{base64_image}"}
+            })
+        else:
+            content.append({
+                "type": "image_url",
+                "image_url": f"data:image/png;base64,{base64_image}",
+            })
+    return content
 
 
 class GeminiVLM:
@@ -62,7 +78,6 @@ class GeminiVLM:
             self.cost_per_output_token = 0.4 / 1_000_000
 
     def call_chat(self, image: list[np.array], text_prompt: str):
-        base64_image = encode_image(image[0])
         try:
             response = self.client.chat.completions.create(
                 model=self.name,
@@ -73,13 +88,7 @@ class GeminiVLM:
                     },
                     {
                         "role": "user",
-                        "content": [
-                            {"type": "text", "text": text_prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": f"data:image/png;base64,{base64_image}",
-                            },
-                        ],
+                        "content": build_multimodal_content(image, text_prompt, qwen_style=False),
                     }
                 ],
                 max_tokens=500,
@@ -95,20 +104,13 @@ class GeminiVLM:
         return response.choices[0].message.content
 
     def call(self, image: list[np.array], text_prompt: str):
-        base64_image = encode_image(image[0])
         try:
             response = self.client.chat.completions.create(
                 model=self.name,
                 messages=[
                     {
                         "role": "user",
-                        "content": [
-                            {"type": "text", "text": text_prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": f"data:image/png;base64,{base64_image}",
-                            },
-                        ],
+                        "content": build_multimodal_content(image, text_prompt, qwen_style=False),
                     }
                 ],
                 max_tokens=500,
@@ -162,7 +164,6 @@ class QwenVLM:
         self.spend = 0
 
     def call_chat(self, image: list[np.array], text_prompt: str):
-        base64_image = encode_image(image[0])
         try:
             response = self.client.chat.completions.create(
                 model=self.name,
@@ -173,15 +174,7 @@ class QwenVLM:
                     },
                     {
                         "role": "user",
-                        "content": [
-                            {"type": "text", "text": text_prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/png;base64,{base64_image}"
-                                }
-                            },
-                        ],
+                        "content": build_multimodal_content(image, text_prompt, qwen_style=True),
                     }
                 ],
                 max_tokens=500,
@@ -197,22 +190,13 @@ class QwenVLM:
         return response.choices[0].message.content
 
     def call(self, image: list[np.array], text_prompt: str):
-        base64_image = encode_image(image[0])
         try:
             response = self.client.chat.completions.create(
                 model=self.name,
                 messages=[
                     {
                         "role": "user",
-                        "content": [
-                            {"type": "text", "text": text_prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/png;base64,{base64_image}"
-                                }
-                            },
-                        ],
+                        "content": build_multimodal_content(image, text_prompt, qwen_style=True),
                     }
                 ],
                 max_tokens=500,

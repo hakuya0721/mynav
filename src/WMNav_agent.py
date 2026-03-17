@@ -11,8 +11,9 @@ from simWrapper import PolarAction
 from utils import *
 from api import *
 
+
 class SimpleMemoryBank:
-    def __init__(self, max_size=128):
+    def __init__(self, max_size=200):
         self.max_size = max_size
         self.items = []
 
@@ -26,6 +27,47 @@ class SimpleMemoryBank:
 
     def __len__(self):
         return len(self.items)
+
+
+class NavigationSkillManager:
+    """Select lightweight navigation skills according to the current context."""
+
+    def __init__(self):
+        self.skill_defs = {
+            'doorway_traverse': "If you see an open doorway or hallway, prefer actions that cross the room boundary and reveal a new area.",
+            'room_prior_search': "Use common-sense room priors for the target object, but do not trust priors more than the current image evidence.",
+            'anti_dead_end': "If the current observation suggests a dead end, a closed door, or repeated failure, avoid spending more steps there.",
+            'subtask_commitment': "If the current subtask is still valid, choose actions that keep making progress on that subtask instead of changing direction randomly.",
+            'goal_alignment': "When the target is visible or likely nearby, prioritize precise alignment and shorter safe moves over broad exploration.",
+            'loop_avoidance': "Avoid repeating recently unhelpful behaviors such as consecutive turnaround decisions in semantically similar places.",
+        }
+
+    def select(self, goal: str, subtask: str, room_hint: str, memory_bundle: dict, goal_flag: bool):
+        skills = ['room_prior_search', 'subtask_commitment']
+        subtask_text = str(subtask or '').lower()
+
+        if room_hint in {'open_doorway', 'hallway'} or 'door' in subtask_text or 'hallway' in subtask_text:
+            skills.append('doorway_traverse')
+        if room_hint in {'dead_end', 'closed_door'} or memory_bundle.get('avoid'):
+            skills.extend(['anti_dead_end', 'loop_avoidance'])
+        if goal_flag or goal.lower() in subtask_text or 'go to the ' in subtask_text:
+            skills.append('goal_alignment')
+
+        ordered = []
+        seen = set()
+        for skill in skills:
+            if skill not in seen:
+                ordered.append(skill)
+                seen.add(skill)
+        return ordered
+
+    def format(self, skill_names):
+        if not skill_names:
+            return 'NONE'
+        lines = ['Navigation skills for this decision:']
+        for idx, name in enumerate(skill_names, 1):
+            lines.append(f"- Skill {idx} ({name}): {self.skill_defs[name]}")
+        return '\n'.join(lines)
 
 
 class Agent:
@@ -383,7 +425,6 @@ class VLMNavAgent(Agent):
             step_metadata['success'] = 0
         finally:
             logging_data['ACTION_NUMBER'] = step_metadata.get('action_number')
-            logging_data['MEMORY_RETRIEVAL'] = memory_context if memory_context else 'NONE'
             logging_data['ACTION_PROMPT'] = action_prompt
             logging_data['ACTION_RESPONSE'] = response
 
@@ -737,15 +778,13 @@ class WMNavAgent(VLMNavAgent):
         self.step_ndx = 0
         self.init_pos = None
         self.turned = -self.cfg['turn_around_cooldown']
+        self.memory_bank = SimpleMemoryBank(max_size=self.cfg.get('memory_bank_size', 200))
+        self.last_memory_signature = None
+        self.skill_manager = NavigationSkillManager()
         self.ActionVLM.reset()
         self.PlanVLM.reset()
         self.PredictVLM.reset()
         self.GoalVLM.reset()
-
-        self.memory_bank = SimpleMemoryBank(max_size=self.cfg.get('memory_bank_size', 128))
-        self.last_memory_signature = None
-        self.last_subtask = None
-        self.no_action_streak = 0
 
     def _initialize_vlms(self, cfg: dict):
         vlm_cls = globals()[cfg['model_cls']]
@@ -1100,99 +1139,162 @@ class WMNavAgent(VLMNavAgent):
         return self.ActionVLM.get_spend()  + self.PlanVLM.get_spend() + self.PredictVLM.get_spend() + self.GoalVLM.get_spend()
 
     def _extract_room_hint(self, goal_reason: str):
-        text = (goal_reason or '').lower()
-        if 'bedroom' in text or 'bed visible' in text:
-            return 'bedroom_like'
-        if 'living room' in text or 'sofa' in text or 'recliner' in text:
-            return 'living_room'
-        if 'hallway' in text or 'corridor' in text or 'entryway' in text:
-            return 'hallway'
-        if 'open door' in text or 'open doorway' in text or 'doorway' in text:
-            return 'open_doorway'
-        if 'kitchen' in text or 'refrigerator' in text:
-            return 'kitchen'
-        if 'dining' in text:
-            return 'dining_area'
+        text = str(goal_reason or '').lower()
+        if not text:
+            return 'unknown'
         if 'closed door' in text:
             return 'closed_door'
-        if 'dead end' in text or 'wall' in text:
+        if 'dead end' in text or 'no visible way' in text or 'closed-off room' in text:
             return 'dead_end'
+        if 'open door' in text or 'open doorway' in text:
+            return 'open_doorway'
+        if 'hallway' in text or 'corridor' in text or 'entryway' in text:
+            return 'hallway'
+        if 'living room' in text or 'recliner' in text or 'couch' in text or 'sofa' in text:
+            return 'living_room'
+        if 'bedroom' in text or 'bed visible' in text or 'wardrobe' in text or 'nightstand' in text:
+            return 'bedroom_like'
+        if 'kitchen' in text or 'refrigerator' in text or 'fridge' in text:
+            return 'kitchen'
+        if 'dining' in text or 'dining area' in text or 'dining room' in text:
+            return 'dining_area'
+        if 'bathroom' in text or 'toilet' in text or 'sink' in text or 'bathtub' in text:
+            return 'bathroom'
         return 'unknown'
 
-    def _goal_target_allows_memory(self, goal: str):
-        return goal in {'bed', 'sofa', 'toilet'}
+    def _categorize_memory(self, item):
+        room_hint = item['room_hint']
+        if item.get('goal_visible'):
+            return 'goal'
+        if room_hint in {'dead_end', 'closed_door'}:
+            return 'avoid'
+        if item['chosen_action'] == 0 and room_hint in {'unknown', 'dead_end', 'closed_door'}:
+            return 'avoid'
+        if room_hint in {'hallway', 'open_doorway', 'living_room', 'bedroom_like', 'bathroom', 'kitchen', 'dining_area'}:
+            return 'support'
+        return 'neutral'
 
-    def _should_store_memory(self, obs: dict, action_number):
-        goal_reason = obs.get('goal_reason', '')
-        room_hint = self._extract_room_hint(goal_reason)
-        if self.step_ndx < 2:
-            return False, room_hint
-        if room_hint in {'closed_door', 'dead_end', 'unknown'}:
-            return False, room_hint
-        sig = (obs.get('subtask'), room_hint)
-        if sig == self.last_memory_signature:
-            return False, room_hint
-        if action_number in (None, 0, -1):
-            return False, room_hint
-        return True, room_hint
-
-    def _score_memory_item(self, goal: str, item: dict):
+    def _goal_room_prior(self, goal: str):
+        goal = str(goal or '').lower()
         priors = {
-            'bed': {'bedroom_like': 3.0, 'open_doorway': 1.2, 'hallway': 0.8, 'living_room': -0.2, 'kitchen': -0.5},
-            'sofa': {'living_room': 3.0, 'hallway': 0.8, 'open_doorway': 0.8, 'bedroom_like': -0.8, 'kitchen': -0.2},
-            'toilet': {'open_doorway': 1.5, 'hallway': 1.0, 'bathroom_like': 3.0, 'living_room': -0.3, 'kitchen': -0.2},
+            'bed': {'bedroom_like': 3.0, 'open_doorway': 1.5, 'hallway': 1.0, 'living_room': 0.2, 'dining_area': 0.0, 'kitchen': -0.2, 'bathroom': -0.2, 'closed_door': -2.0, 'dead_end': -3.0},
+            'sofa': {'living_room': 3.0, 'hallway': 1.0, 'open_doorway': 1.0, 'dining_area': 0.5, 'bedroom_like': -1.0, 'kitchen': 0.0, 'bathroom': -1.0, 'closed_door': -2.0, 'dead_end': -3.0},
+            'chair': {'living_room': 1.5, 'dining_area': 1.5, 'hallway': 0.5, 'open_doorway': 0.8, 'bedroom_like': 0.5, 'kitchen': 0.5, 'bathroom': -0.5, 'closed_door': -2.0, 'dead_end': -3.0},
+            'tv screen': {'living_room': 2.5, 'bedroom_like': 0.8, 'hallway': 0.2, 'open_doorway': 0.8, 'dining_area': 0.0, 'kitchen': -0.5, 'bathroom': -1.0, 'closed_door': -2.0, 'dead_end': -3.0},
+            'toilet': {'bathroom': 3.0, 'hallway': 1.0, 'open_doorway': 1.0, 'living_room': -1.0, 'bedroom_like': -1.0, 'kitchen': -1.0, 'dining_area': -1.0, 'closed_door': -2.0, 'dead_end': -3.0},
         }
-        room_hint = item.get('room_hint', 'unknown')
-        score = priors.get(goal, {}).get(room_hint, 0.0)
-        if item.get('subtask') and 'open door' in item['subtask'].lower():
-            score += 0.3
-        return score
+        return priors.get(goal, {'open_doorway': 1.0, 'hallway': 0.8, 'living_room': 0.5, 'dining_area': 0.3, 'bedroom_like': 0.3, 'kitchen': 0.2, 'bathroom': 0.2, 'closed_door': -2.0, 'dead_end': -3.0})
 
-    def _should_use_memory(self, goal: str, a_final: list, obs: dict):
-        if not self._goal_target_allows_memory(goal):
+    def _should_store_memory(self, item):
+        if item['step'] < self.cfg.get('memory_min_step', 2):
             return False
-        if len(self.memory_bank) < 2:
+        signature = (item['subtask'], item['room_hint'], item['chosen_action'], item['memory_type'])
+        if self.last_memory_signature == signature:
             return False
-        if self.step_ndx < 6:
+        if len(self.memory_bank.items) > 0:
+            last = self.memory_bank.items[-1]
+            if (
+                last['room_hint'] == item['room_hint']
+                and last['subtask'] == item['subtask']
+                and last['memory_type'] == item['memory_type']
+                and abs(item['step'] - last['step']) <= 1
+            ):
+                return False
+        if item['memory_type'] == 'neutral' and item['room_hint'] == 'unknown':
             return False
+        return True
+
+    def _maybe_add_memory(self, obs: dict, chosen_action: int):
         room_hint = self._extract_room_hint(obs.get('goal_reason', ''))
-        subtask = obs.get('subtask', '')
-        repeated = self.last_subtask is not None and self.last_subtask == subtask
-        few_actions = len(a_final) <= 2
-        return repeated or few_actions or room_hint in {'hallway', 'open_doorway'} or self.no_action_streak >= 1
-
-    def _build_memory_context(self, goal: str, obs: dict, a_final: list):
-        if not self._should_use_memory(goal, a_final, obs):
-            return ''
-        scored = []
-        for item in self.memory_bank.items[:-2]:
-            s = self._score_memory_item(goal, item)
-            if s > 0:
-                scored.append((s, item))
-        if not scored:
-            return ''
-        scored.sort(key=lambda x: x[0], reverse=True)
-        selected = [m for _, m in scored[:2]]
-        lines = [
-            'Weak historical hints from this episode (use only if they agree with the current image):'
-        ]
-        for i, item in enumerate(selected, 1):
-            lines.append(f"- Hint {i}: earlier step {item.get('step')}; subtask={item.get('subtask')}; room_hint={item.get('room_hint')}")
-        return '\n' + '\n'.join(lines)
-
-    def _maybe_store_memory(self, obs: dict, action_number):
-        should_store, room_hint = self._should_store_memory(obs, action_number)
-        self.last_subtask = obs.get('subtask')
-        if not should_store:
-            return
         item = {
-            'step': self.step_ndx,
-            'goal': obs.get('goal'),
-            'subtask': obs.get('subtask'),
+            'step': int(self.step_ndx),
+            'goal': str(obs.get('goal', '')),
+            'subtask': str(obs.get('subtask', '{}')),
             'room_hint': room_hint,
+            'chosen_action': int(chosen_action) if chosen_action is not None else -99,
+            'goal_visible': bool(obs.get('goal_flag', False)),
         }
-        self.memory_bank.add(item)
-        self.last_memory_signature = (item['subtask'], item['room_hint'])
+        item['memory_type'] = self._categorize_memory(item)
+        if self._should_store_memory(item):
+            self.memory_bank.add(item)
+            self.last_memory_signature = (item['subtask'], item['room_hint'], item['chosen_action'], item['memory_type'])
+
+    def _retrieve_memories(self, goal: str, current_room_hint: str, topk: int = 3):
+        if not hasattr(self, 'memory_bank') or len(self.memory_bank) == 0:
+            return {'support': [], 'avoid': [], 'goal': []}
+        priors = self._goal_room_prior(goal)
+        skip_recent = self.cfg.get('memory_skip_recent', 3)
+        support, avoid, goal_memories = [], [], []
+        for mem in self.memory_bank.items:
+            if mem['step'] >= self.step_ndx - skip_recent:
+                continue
+            score = 0.0
+            score += priors.get(mem['room_hint'], 0.0)
+            if mem['room_hint'] == current_room_hint and current_room_hint not in {'unknown', 'closed_door', 'dead_end'}:
+                score += 0.75
+            if mem['chosen_action'] == 0:
+                score -= 0.5
+            if 'open door' in mem['subtask'].lower() or 'hallway' in mem['subtask'].lower():
+                score += 0.25
+            recency_bonus = max(0.0, 1.0 - 0.03 * (self.step_ndx - mem['step']))
+            score += recency_bonus
+            if mem['memory_type'] == 'avoid':
+                avoid.append((-(score), mem))
+            elif mem['memory_type'] == 'goal':
+                goal_memories.append((score + 1.0, mem))
+            else:
+                support.append((score, mem))
+
+        support.sort(key=lambda x: x[0], reverse=True)
+        avoid.sort(key=lambda x: x[0], reverse=True)
+        goal_memories.sort(key=lambda x: x[0], reverse=True)
+        return {
+            'support': [m for s, m in support[:topk] if s > -0.25],
+            'avoid': [m for s, m in avoid[:max(1, topk - 1)] if s > -0.1],
+            'goal': [m for s, m in goal_memories[:1]],
+        }
+
+    def _summarize_memory_statistics(self, goal: str):
+        if not hasattr(self, 'memory_bank') or len(self.memory_bank) == 0:
+            return 'NONE'
+        priors = self._goal_room_prior(goal)
+        room_scores = {}
+        for mem in self.memory_bank.items:
+            hint = mem['room_hint']
+            if hint == 'unknown':
+                continue
+            room_scores.setdefault(hint, 0.0)
+            room_scores[hint] += priors.get(hint, 0.0)
+            if mem['memory_type'] == 'support':
+                room_scores[hint] += 0.5
+            elif mem['memory_type'] == 'avoid':
+                room_scores[hint] -= 0.75
+            elif mem['memory_type'] == 'goal':
+                room_scores[hint] += 1.0
+        ranked = sorted(room_scores.items(), key=lambda x: x[1], reverse=True)
+        if not ranked:
+            return 'NONE'
+        top_lines = [f"- {name}: score={score:.2f}" for name, score in ranked[:3]]
+        return "Episode memory summary:\n" + "\n".join(top_lines)
+
+    def _format_memory_context(self, memory_bundle):
+        if not any(memory_bundle.values()):
+            return 'NONE'
+        lines = [
+            'Relevant past memories from this episode:',
+            'Use them only as supporting evidence. Prioritize the current image if there is a conflict.'
+        ]
+        for i, mem in enumerate(memory_bundle.get('goal', []), 1):
+            lines.append(f"- Goal Memory {i}: step {mem['step']}; subtask={mem['subtask']}; room_hint={mem['room_hint']}")
+        for i, mem in enumerate(memory_bundle.get('support', []), 1):
+            lines.append(f"- Support Memory {i}: step {mem['step']}; subtask={mem['subtask']}; room_hint={mem['room_hint']}; chosen_action={mem['chosen_action']}")
+        for i, mem in enumerate(memory_bundle.get('avoid', []), 1):
+            lines.append(f"- Avoid Memory {i}: step {mem['step']}; subtask={mem['subtask']}; room_hint={mem['room_hint']}; chosen_action={mem['chosen_action']}")
+        return '\n'.join(lines)
+
+    def _build_skill_context(self, goal: str, subtask: str, current_room_hint: str, memory_bundle: dict, goal_flag: bool):
+        selected_skills = self.skill_manager.select(goal, subtask, current_room_hint, memory_bundle, goal_flag)
+        return self.skill_manager.format(selected_skills)
 
     def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str, obs: dict=None):
         """
@@ -1201,9 +1303,23 @@ class WMNavAgent(VLMNavAgent):
         """
         prompt_type = 'action'
         action_prompt = self._construct_prompt(goal, prompt_type, subtask, num_actions=len(a_final))
-        memory_context = self._build_memory_context(goal, obs or {}, a_final)
-        if memory_context:
-            action_prompt += memory_context
+        current_room_hint = self._extract_room_hint(obs.get('goal_reason', '')) if obs is not None else 'unknown'
+        retrieved = self._retrieve_memories(goal, current_room_hint, topk=self.cfg.get('memory_topk', 3))
+        memory_context = self._format_memory_context(retrieved)
+        skill_context = self._build_skill_context(
+            goal,
+            subtask,
+            current_room_hint,
+            retrieved,
+            bool(obs.get('goal_flag', False)) if obs is not None else False
+        )
+        memory_summary = self._summarize_memory_statistics(goal)
+        if memory_context != 'NONE':
+            action_prompt = action_prompt + "\n\n" + memory_context
+        if memory_summary != 'NONE':
+            action_prompt = action_prompt + "\n\n" + memory_summary
+        if skill_context != 'NONE':
+            action_prompt = action_prompt + "\n\n" + skill_context
 
         prompt_images = [images['color_sensor']]
         if 'goal_image' in images:
@@ -1220,7 +1336,9 @@ class WMNavAgent(VLMNavAgent):
             step_metadata['success'] = 0
         finally:
             logging_data['ACTION_NUMBER'] = step_metadata.get('action_number')
-            logging_data['MEMORY_RETRIEVAL'] = memory_context if memory_context else 'NONE'
+            logging_data['MEMORY_RETRIEVAL'] = memory_context
+            logging_data['MEMORY_SUMMARY'] = memory_summary
+            logging_data['ACTION_SKILLS'] = skill_context
             logging_data['ACTION_PROMPT'] = action_prompt
             logging_data['ACTION_RESPONSE'] = response
 
@@ -1240,13 +1358,19 @@ class WMNavAgent(VLMNavAgent):
         return number, location_response
 
     def _get_goal_position(self, action_goal, idx, agent_state):
-        r, theta = None, None
+        selected_key = None
         for key, value in action_goal.items():
             if value == idx:
-                r, theta = key
+                selected_key = key
                 break
-        if r is None or theta is None:
-            return agent_state.position, np.zeros((self.map_size, self.map_size), dtype=bool)
+
+        if selected_key is None:
+            logging.warning(
+                f'Goal locator selected action {idx}, but projected goal candidates were {sorted(action_goal.values())}'
+            )
+            return None, None
+
+        r, theta = selected_key
 
         agent_coords = self._global_to_grid(agent_state.position)
 
@@ -1274,12 +1398,18 @@ class WMNavAgent(VLMNavAgent):
         a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, [obs['color_sensor']], goal)
 
         goal_image = candidate_images['color_sensor'].copy()
+        goal_number = None
+        location_response = 'NONE'
         if a_goal is not None:
             goal_number, location_response = self._goal_module(goal_image, a_goal, goal)
             images['goal_image'] = goal_image
             if goal_number is not None and goal_number != 0:
                 goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)  # get goal position and update goal mask
-                self.goal_position.append(goal_position)
+                if goal_position is not None:
+                    self.goal_position.append(goal_position)
+                else:
+                    logging.warning(f'Ignoring invalid goal locator choice {goal_number} at step {self.step_ndx}')
+                    goal_number = 0
 
         step_metadata['object'] = goal
 
@@ -1287,19 +1417,20 @@ class WMNavAgent(VLMNavAgent):
         if step_metadata['called_stopping']:
             step_metadata['action_number'] = -1
             agent_action = PolarAction.stop
-            logging_data = {}
+            logging_data = {'STEP_MODE': 'stop', 'MEMORY_RETRIEVAL': 'NONE', 'ACTION_PROMPT': 'NONE', 'ACTION_RESPONSE': 'NONE'}
         else:
             if a_goal is not None and goal_number is not None and goal_number != 0:
-                logging_data = {}
+                logging_data = {'STEP_MODE': 'locator', 'MEMORY_RETRIEVAL': 'NONE', 'ACTION_PROMPT': 'NONE', 'ACTION_RESPONSE': 'NONE'}
                 logging_data['ACTION_NUMBER'] = int(goal_number)
                 step_metadata['action_number'] = goal_number
                 a_final = a_goal
             else:
                 step_metadata, logging_data, _ = self._prompting(goal, a_final, images, step_metadata, obs['subtask'], obs=obs)
+                logging_data['STEP_MODE'] = 'action'
             agent_action = self._action_number_to_polar(step_metadata['action_number'], list(a_final))
+            self._maybe_add_memory(obs, step_metadata.get('action_number'))
         if a_goal is not None:
             logging_data['LOCATOR_RESPONSE'] = location_response
-        self._maybe_store_memory(obs, step_metadata.get('action_number'))
         metadata = {
             'step_metadata': step_metadata,
             'logging_data': logging_data,
@@ -1334,9 +1465,24 @@ class WMNavAgent(VLMNavAgent):
     def _planning_module(self, planning_image: list[np.array], previous_subtask, goal_reason: str, goal):
         """Determines if the agent should stop."""
         planning_prompt = self._construct_prompt(goal, 'planning', previous_subtask, goal_reason)
+        current_room_hint = self._extract_room_hint(goal_reason)
+        retrieved = self._retrieve_memories(goal, current_room_hint, topk=self.cfg.get('memory_topk', 3))
+        memory_context = self._format_memory_context(retrieved)
+        skill_context = self._build_skill_context(goal, previous_subtask, current_room_hint, retrieved, False)
+        memory_summary = self._summarize_memory_statistics(goal)
+        if memory_context != 'NONE':
+            planning_prompt = planning_prompt + "\n\n" + memory_context
+        if memory_summary != 'NONE':
+            planning_prompt = planning_prompt + "\n\n" + memory_summary
+        if skill_context != 'NONE':
+            planning_prompt = planning_prompt + "\n\n" + skill_context
         planning_response = self.PlanVLM.call([planning_image], planning_prompt)
         planning_response = planning_response.replace('false', 'False').replace('true', 'True')
         dct = self._eval_response(planning_response)
+        if isinstance(dct, dict):
+            dct['_memory_context'] = memory_context
+            dct['_memory_summary'] = memory_summary
+            dct['_skill_context'] = skill_context
 
         return dct
 
@@ -1464,7 +1610,7 @@ class WMNavAgent(VLMNavAgent):
             print('response:', response)
             goal_flag, subtask = False, '{}'
 
-        return goal_flag, subtask
+        return goal_flag, subtask, response.get('_memory_context', 'NONE'), response.get('_memory_summary', 'NONE'), response.get('_skill_context', 'NONE')
 
     def _construct_prompt(self, goal: str, prompt_type:str, subtask: str='{}', reason: str='{}', num_actions: int=0):
         if prompt_type == 'goal':
