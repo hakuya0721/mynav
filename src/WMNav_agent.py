@@ -8,67 +8,10 @@ import ast
 import concurrent.futures
 
 from simWrapper import PolarAction
+from room_search_skill import RoomSearchSkill
+from room_skill import ROOM_TYPE_ORDER, RoomClassificationSkill
 from utils import *
 from api import *
-
-
-class SimpleMemoryBank:
-    def __init__(self, max_size=200):
-        self.max_size = max_size
-        self.items = []
-
-    def reset(self):
-        self.items = []
-
-    def add(self, item):
-        self.items.append(item)
-        if len(self.items) > self.max_size:
-            self.items.pop(0)
-
-    def __len__(self):
-        return len(self.items)
-
-
-class NavigationSkillManager:
-    """Select lightweight navigation skills according to the current context."""
-
-    def __init__(self):
-        self.skill_defs = {
-            'doorway_traverse': "If you see an open doorway or hallway, prefer actions that cross the room boundary and reveal a new area.",
-            'room_prior_search': "Use common-sense room priors for the target object, but do not trust priors more than the current image evidence.",
-            'anti_dead_end': "If the current observation suggests a dead end, a closed door, or repeated failure, avoid spending more steps there.",
-            'subtask_commitment': "If the current subtask is still valid, choose actions that keep making progress on that subtask instead of changing direction randomly.",
-            'goal_alignment': "When the target is visible or likely nearby, prioritize precise alignment and shorter safe moves over broad exploration.",
-            'loop_avoidance': "Avoid repeating recently unhelpful behaviors such as consecutive turnaround decisions in semantically similar places.",
-        }
-
-    def select(self, goal: str, subtask: str, room_hint: str, memory_bundle: dict, goal_flag: bool):
-        skills = ['room_prior_search', 'subtask_commitment']
-        subtask_text = str(subtask or '').lower()
-
-        if room_hint in {'open_doorway', 'hallway'} or 'door' in subtask_text or 'hallway' in subtask_text:
-            skills.append('doorway_traverse')
-        if room_hint in {'dead_end', 'closed_door'} or memory_bundle.get('avoid'):
-            skills.extend(['anti_dead_end', 'loop_avoidance'])
-        if goal_flag or goal.lower() in subtask_text or 'go to the ' in subtask_text:
-            skills.append('goal_alignment')
-
-        ordered = []
-        seen = set()
-        for skill in skills:
-            if skill not in seen:
-                ordered.append(skill)
-                seen.add(skill)
-        return ordered
-
-    def format(self, skill_names):
-        if not skill_names:
-            return 'NONE'
-        lines = ['Navigation skills for this decision:']
-        for idx, name in enumerate(skill_names, 1):
-            lines.append(f"- Skill {idx} ({name}): {self.skill_defs[name]}")
-        return '\n'.join(lines)
-
 
 class Agent:
     def __init__(self, cfg: dict):
@@ -656,6 +599,42 @@ class VLMNavAgent(Agent):
 
         return (x, y)
 
+    def _grid_to_global(self, coords: tuple[int, int], y: float):
+        resolution = self.voxel_map.shape
+        dx = (coords[0] - resolution[1] // 2) / self.scale
+        dz = (coords[1] - resolution[0] // 2) / self.scale
+        return np.array([self.init_pos[0] + dx, y, self.init_pos[2] + dz], dtype=np.float32)
+
+    @staticmethod
+    def _circular_distance(a: float, b: float) -> float:
+        diff = abs(a - b) % 360
+        return min(diff, 360 - diff)
+
+    def choose_survey_goal_rotate(self, agent_state: habitat_sim.AgentState, allowed_mask: np.ndarray, fallback_goal_rotate: int):
+        if allowed_mask is None or not np.any(allowed_mask):
+            return fallback_goal_rotate
+
+        target_mask = allowed_mask.copy()
+        active_session = self.room_search_skill.active_session
+        if active_session is not None and active_session.coverage_mask is not None:
+            unexplored_target = np.logical_and(target_mask, ~active_session.coverage_mask)
+            if np.any(unexplored_target):
+                target_mask = unexplored_target
+
+        ys, xs = np.where(target_mask)
+        if len(xs) == 0:
+            return fallback_goal_rotate
+
+        centroid = (int(np.mean(xs)), int(np.mean(ys)))
+        target_global = self._grid_to_global(centroid, agent_state.position[1])
+        target_local = global_to_local(agent_state.position, agent_state.rotation, target_global)
+        theta_deg = np.degrees(np.arctan2(target_local[0], -target_local[2])) % 360
+
+        candidate_indices = [1, 3, 5, 7, 9, 11]
+        candidate_angles = {idx: (idx * 30) % 360 for idx in candidate_indices}
+        best_idx = min(candidate_indices, key=lambda idx: self._circular_distance(theta_deg, candidate_angles[idx]))
+        return best_idx if self._circular_distance(theta_deg, candidate_angles[best_idx]) <= 90 else fallback_goal_rotate
+
     def _generate_voxel(self, a_final: dict, zoom: int=9, agent_state: habitat_sim.AgentState=None, chosen_action: int=None, step: int=None):
         """For visualization purposes, add the agent's position and actions onto the voxel map"""
         agent_coords = self._global_to_grid(agent_state.position)
@@ -778,13 +757,18 @@ class WMNavAgent(VLMNavAgent):
         self.step_ndx = 0
         self.init_pos = None
         self.turned = -self.cfg['turn_around_cooldown']
-        self.memory_bank = SimpleMemoryBank(max_size=self.cfg.get('memory_bank_size', 200))
-        self.last_memory_signature = None
-        self.skill_manager = NavigationSkillManager()
+        self.room_skill = RoomClassificationSkill(self.voxel_map.shape)
+        self.room_search_skill = RoomSearchSkill(
+            map_shape=self.voxel_map.shape[:2],
+            relevance_threshold=self.cfg.get('room_survey_start_threshold', 6.5),
+            min_steps=self.cfg.get('room_survey_min_steps', 2),
+            max_steps=self.cfg.get('room_survey_max_steps', 5),
+        )
         self.ActionVLM.reset()
         self.PlanVLM.reset()
         self.PredictVLM.reset()
         self.GoalVLM.reset()
+        self.RoomVLM.reset()
 
     def _initialize_vlms(self, cfg: dict):
         vlm_cls = globals()[cfg['model_cls']]
@@ -797,6 +781,7 @@ class WMNavAgent(VLMNavAgent):
         self.PlanVLM: VLM = vlm_cls(**cfg['model_kwargs'])
         self.GoalVLM: VLM = vlm_cls(**cfg['model_kwargs'])
         self.PredictVLM: VLM = vlm_cls(**cfg['model_kwargs'])
+        self.RoomVLM: VLM = vlm_cls(**cfg['model_kwargs'])
 
     def _update_panoramic_voxel(self, r: float, theta: float, agent_state: habitat_sim.AgentState, clip_dist: float, clip_frac: float):
         """Update the voxel map to mark actions as explored"""
@@ -1038,6 +1023,8 @@ class WMNavAgent(VLMNavAgent):
         else:
             a_initial = self._navigability(obs)
             a_final = self._action_proposer(a_initial, agent_state)
+            if obs.get('room_survey_active'):
+                a_final = self._filter_actions_to_room(a_final, agent_state, obs.get('room_survey_allowed_mask'))
             if obs['goal_flag']:
                 a_goal = self._goal_proposer(a_initial, agent_state)
 
@@ -1136,190 +1123,351 @@ class WMNavAgent(VLMNavAgent):
         return a_initial
 
     def get_spend(self):
-        return self.ActionVLM.get_spend()  + self.PlanVLM.get_spend() + self.PredictVLM.get_spend() + self.GoalVLM.get_spend()
+        return (
+            self.ActionVLM.get_spend()
+            + self.PlanVLM.get_spend()
+            + self.PredictVLM.get_spend()
+            + self.GoalVLM.get_spend()
+            + self.RoomVLM.get_spend()
+        )
 
-    def _extract_room_hint(self, goal_reason: str):
-        text = str(goal_reason or '').lower()
-        if not text:
-            return 'unknown'
-        if 'closed door' in text:
-            return 'closed_door'
-        if 'dead end' in text or 'no visible way' in text or 'closed-off room' in text:
-            return 'dead_end'
-        if 'open door' in text or 'open doorway' in text:
-            return 'open_doorway'
-        if 'hallway' in text or 'corridor' in text or 'entryway' in text:
-            return 'hallway'
-        if 'living room' in text or 'recliner' in text or 'couch' in text or 'sofa' in text:
-            return 'living_room'
-        if 'bedroom' in text or 'bed visible' in text or 'wardrobe' in text or 'nightstand' in text:
-            return 'bedroom_like'
-        if 'kitchen' in text or 'refrigerator' in text or 'fridge' in text:
-            return 'kitchen'
-        if 'dining' in text or 'dining area' in text or 'dining room' in text:
-            return 'dining_area'
-        if 'bathroom' in text or 'toilet' in text or 'sink' in text or 'bathtub' in text:
-            return 'bathroom'
-        return 'unknown'
+    def _get_room_base_map(self):
+        topdown_map = self.voxel_map.copy()
+        mask = np.all(self.explored_map == self.explored_color, axis=-1)
+        topdown_map[mask] = self.explored_color
+        return topdown_map
 
-    def _categorize_memory(self, item):
-        room_hint = item['room_hint']
-        if item.get('goal_visible'):
-            return 'goal'
-        if room_hint in {'dead_end', 'closed_door'}:
-            return 'avoid'
-        if item['chosen_action'] == 0 and room_hint in {'unknown', 'dead_end', 'closed_door'}:
-            return 'avoid'
-        if room_hint in {'hallway', 'open_doorway', 'living_room', 'bedroom_like', 'bathroom', 'kitchen', 'dining_area'}:
-            return 'support'
-        return 'neutral'
+    def _build_visible_space_mask(self, agent_state: habitat_sim.AgentState):
+        agent_coords = self._global_to_grid(agent_state.position)
+        room_mask = np.zeros((self.map_size, self.map_size), dtype=np.uint8)
+        for angle in ('30', '90', '150', '210', '270', '330'):
+            mask = self.effective_mask.get(angle)
+            if mask is not None:
+                room_mask[mask] = 1
 
-    def _goal_room_prior(self, goal: str):
-        goal = str(goal or '').lower()
-        priors = {
-            'bed': {'bedroom_like': 3.0, 'open_doorway': 1.5, 'hallway': 1.0, 'living_room': 0.2, 'dining_area': 0.0, 'kitchen': -0.2, 'bathroom': -0.2, 'closed_door': -2.0, 'dead_end': -3.0},
-            'sofa': {'living_room': 3.0, 'hallway': 1.0, 'open_doorway': 1.0, 'dining_area': 0.5, 'bedroom_like': -1.0, 'kitchen': 0.0, 'bathroom': -1.0, 'closed_door': -2.0, 'dead_end': -3.0},
-            'chair': {'living_room': 1.5, 'dining_area': 1.5, 'hallway': 0.5, 'open_doorway': 0.8, 'bedroom_like': 0.5, 'kitchen': 0.5, 'bathroom': -0.5, 'closed_door': -2.0, 'dead_end': -3.0},
-            'tv screen': {'living_room': 2.5, 'bedroom_like': 0.8, 'hallway': 0.2, 'open_doorway': 0.8, 'dining_area': 0.0, 'kitchen': -0.5, 'bathroom': -1.0, 'closed_door': -2.0, 'dead_end': -3.0},
-            'toilet': {'bathroom': 3.0, 'hallway': 1.0, 'open_doorway': 1.0, 'living_room': -1.0, 'bedroom_like': -1.0, 'kitchen': -1.0, 'dining_area': -1.0, 'closed_door': -2.0, 'dead_end': -3.0},
-        }
-        return priors.get(goal, {'open_doorway': 1.0, 'hallway': 0.8, 'living_room': 0.5, 'dining_area': 0.3, 'bedroom_like': 0.3, 'kitchen': 0.2, 'bathroom': 0.2, 'closed_door': -2.0, 'dead_end': -3.0})
+        if not np.any(room_mask):
+            for angle in ('30', '90', '150', '210', '270', '330'):
+                mask = self.panoramic_mask.get(angle)
+                if mask is not None:
+                    room_mask[mask] = 1
 
-    def _should_store_memory(self, item):
-        if item['step'] < self.cfg.get('memory_min_step', 2):
-            return False
-        signature = (item['subtask'], item['room_hint'], item['chosen_action'], item['memory_type'])
-        if self.last_memory_signature == signature:
-            return False
-        if len(self.memory_bank.items) > 0:
-            last = self.memory_bank.items[-1]
-            if (
-                last['room_hint'] == item['room_hint']
-                and last['subtask'] == item['subtask']
-                and last['memory_type'] == item['memory_type']
-                and abs(item['step'] - last['step']) <= 1
-            ):
-                return False
-        if item['memory_type'] == 'neutral' and item['room_hint'] == 'unknown':
-            return False
-        return True
+        if not np.any(room_mask):
+            fallback = np.zeros_like(room_mask)
+            cv2.circle(fallback, agent_coords, 80, 1, -1)
+            room_mask = fallback
 
-    def _maybe_add_memory(self, obs: dict, chosen_action: int):
-        room_hint = self._extract_room_hint(obs.get('goal_reason', ''))
-        item = {
-            'step': int(self.step_ndx),
-            'goal': str(obs.get('goal', '')),
-            'subtask': str(obs.get('subtask', '{}')),
-            'room_hint': room_hint,
-            'chosen_action': int(chosen_action) if chosen_action is not None else -99,
-            'goal_visible': bool(obs.get('goal_flag', False)),
-        }
-        item['memory_type'] = self._categorize_memory(item)
-        if self._should_store_memory(item):
-            self.memory_bank.add(item)
-            self.last_memory_signature = (item['subtask'], item['room_hint'], item['chosen_action'], item['memory_type'])
+        # Keep the room proposal conservative so it does not spill through doors too easily.
+        close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+        room_mask = cv2.morphologyEx(room_mask, cv2.MORPH_CLOSE, close_kernel)
 
-    def _retrieve_memories(self, goal: str, current_room_hint: str, topk: int = 3):
-        if not hasattr(self, 'memory_bank') or len(self.memory_bank) == 0:
-            return {'support': [], 'avoid': [], 'goal': []}
-        priors = self._goal_room_prior(goal)
-        skip_recent = self.cfg.get('memory_skip_recent', 3)
-        support, avoid, goal_memories = [], [], []
-        for mem in self.memory_bank.items:
-            if mem['step'] >= self.step_ndx - skip_recent:
+        # Retain only the connected region around the agent to avoid merging nearby rooms.
+        room_mask[max(0, agent_coords[1] - 6):agent_coords[1] + 7, max(0, agent_coords[0] - 6):agent_coords[0] + 7] = 1
+        num_labels, labels = cv2.connectedComponents(room_mask.astype(np.uint8))
+        if num_labels > 1:
+            agent_label = labels[agent_coords[1], agent_coords[0]]
+            if agent_label != 0:
+                room_mask = (labels == agent_label).astype(np.uint8)
+        return room_mask.astype(bool)
+
+    def _build_direction_trigger_mask(self, direction_angle: str):
+        direction_mask = self.effective_mask.get(direction_angle)
+        if direction_mask is None or not np.any(direction_mask):
+            direction_mask = self.panoramic_mask.get(direction_angle)
+        if direction_mask is None:
+            empty = np.zeros((self.map_size, self.map_size), dtype=bool)
+            return empty, 0
+
+        trigger_mask = direction_mask.astype(np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+        trigger_mask = cv2.morphologyEx(trigger_mask, cv2.MORPH_OPEN, kernel)
+        trigger_mask = cv2.morphologyEx(trigger_mask, cv2.MORPH_CLOSE, kernel)
+        trigger_mask = trigger_mask.astype(bool)
+
+        explored_mask = np.all(self.explored_map == self.explored_color, axis=-1)
+        trigger_mask = np.logical_and(trigger_mask, ~explored_mask)
+        trigger_mask = np.logical_and(trigger_mask, ~self.room_skill.claimed_mask())
+        if self.room_search_skill.surveyed_mask is not None:
+            trigger_mask = np.logical_and(trigger_mask, ~self.room_search_skill.surveyed_mask)
+
+        return trigger_mask, int(direction_mask.sum())
+
+    def _compose_room_trigger_image(self, panoramic_image, direction_image, direction_angle: str):
+        panorama = panoramic_image.copy()
+        forward = direction_image.copy()
+
+        target_width = panorama.shape[1]
+        target_height = max(240, panorama.shape[0] // 2)
+        forward = cv2.resize(forward, (target_width, target_height), interpolation=cv2.INTER_AREA)
+
+        cv2.putText(panorama, "Current panoramic context", (30, 55), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3, cv2.LINE_AA)
+        cv2.putText(forward, f"Selected forward region angle {direction_angle}", (30, 55), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3, cv2.LINE_AA)
+
+        separator = np.full((12, target_width, 3), 220, dtype=np.uint8)
+        return np.concatenate([panorama, separator, forward], axis=0)
+
+    def _room_module(self, room_image, room_memory_summary, goal, direction_angle: str):
+        room_prompt = self._construct_prompt(goal, 'room', reason=f"{room_memory_summary} Selected direction angle: {direction_angle}.")
+        room_response = self.RoomVLM.call([room_image], room_prompt)
+        room_response = room_response.replace('false', 'False').replace('true', 'True')
+        parsed = self._eval_response(room_response)
+        return room_prompt, room_response, parsed
+
+    @staticmethod
+    def _goal_terms(goal: str) -> set[str]:
+        cleaned = str(goal).strip().lower().replace('_', ' ')
+        pieces = [piece for piece in cleaned.split() if len(piece) > 2 or piece == 'tv']
+        terms = {cleaned, cleaned.replace(' ', '_')}
+        terms.update(pieces)
+
+        expanded = set()
+        for term in terms:
+            if not term:
                 continue
-            score = 0.0
-            score += priors.get(mem['room_hint'], 0.0)
-            if mem['room_hint'] == current_room_hint and current_room_hint not in {'unknown', 'closed_door', 'dead_end'}:
-                score += 0.75
-            if mem['chosen_action'] == 0:
-                score -= 0.5
-            if 'open door' in mem['subtask'].lower() or 'hallway' in mem['subtask'].lower():
-                score += 0.25
-            recency_bonus = max(0.0, 1.0 - 0.03 * (self.step_ndx - mem['step']))
-            score += recency_bonus
-            if mem['memory_type'] == 'avoid':
-                avoid.append((-(score), mem))
-            elif mem['memory_type'] == 'goal':
-                goal_memories.append((score + 1.0, mem))
+            expanded.add(term)
+            if term.endswith('ies') and len(term) > 3:
+                expanded.add(f"{term[:-3]}y")
+            elif term.endswith('y') and len(term) > 1:
+                expanded.add(f"{term[:-1]}ies")
+            elif term.endswith('s') and len(term) > 3:
+                expanded.add(term[:-1])
             else:
-                support.append((score, mem))
+                expanded.add(f"{term}s")
+        return {term for term in expanded if term}
 
-        support.sort(key=lambda x: x[0], reverse=True)
-        avoid.sort(key=lambda x: x[0], reverse=True)
-        goal_memories.sort(key=lambda x: x[0], reverse=True)
-        return {
-            'support': [m for s, m in support[:topk] if s > -0.25],
-            'avoid': [m for s, m in avoid[:max(1, topk - 1)] if s > -0.1],
-            'goal': [m for s, m in goal_memories[:1]],
-        }
+    def _reason_has_positive_goal_evidence(self, explanation: str, goal: str) -> bool:
+        text = str(explanation).strip().lower()
+        if not text:
+            return False
 
-    def _summarize_memory_statistics(self, goal: str):
-        if not hasattr(self, 'memory_bank') or len(self.memory_bank) == 0:
-            return 'NONE'
-        priors = self._goal_room_prior(goal)
-        room_scores = {}
-        for mem in self.memory_bank.items:
-            hint = mem['room_hint']
-            if hint == 'unknown':
-                continue
-            room_scores.setdefault(hint, 0.0)
-            room_scores[hint] += priors.get(hint, 0.0)
-            if mem['memory_type'] == 'support':
-                room_scores[hint] += 0.5
-            elif mem['memory_type'] == 'avoid':
-                room_scores[hint] -= 0.75
-            elif mem['memory_type'] == 'goal':
-                room_scores[hint] += 1.0
-        ranked = sorted(room_scores.items(), key=lambda x: x[1], reverse=True)
-        if not ranked:
-            return 'NONE'
-        top_lines = [f"- {name}: score={score:.2f}" for name, score in ranked[:3]]
-        return "Episode memory summary:\n" + "\n".join(top_lines)
+        terms = self._goal_terms(goal)
+        matched_terms = [term for term in terms if term in text]
+        if not matched_terms:
+            return False
 
-    def _format_memory_context(self, memory_bundle):
-        if not any(memory_bundle.values()):
-            return 'NONE'
-        lines = [
-            'Relevant past memories from this episode:',
-            'Use them only as supporting evidence. Prioritize the current image if there is a conflict.'
+        negative_patterns = [
+            'does not show',
+            'do not show',
+            'not show',
+            'not found',
+            'not in the immediate view',
+            'not in view',
+            'not visible',
+            'no visible',
+            'no sign of',
+            'no clear indication of',
+            'unlikely to contain',
+            'less likely to contain',
+            'possibility of finding',
+            'might contain',
+            'may contain',
         ]
-        for i, mem in enumerate(memory_bundle.get('goal', []), 1):
-            lines.append(f"- Goal Memory {i}: step {mem['step']}; subtask={mem['subtask']}; room_hint={mem['room_hint']}")
-        for i, mem in enumerate(memory_bundle.get('support', []), 1):
-            lines.append(f"- Support Memory {i}: step {mem['step']}; subtask={mem['subtask']}; room_hint={mem['room_hint']}; chosen_action={mem['chosen_action']}")
-        for i, mem in enumerate(memory_bundle.get('avoid', []), 1):
-            lines.append(f"- Avoid Memory {i}: step {mem['step']}; subtask={mem['subtask']}; room_hint={mem['room_hint']}; chosen_action={mem['chosen_action']}")
-        return '\n'.join(lines)
+        if any(pattern in text for pattern in negative_patterns):
+            return False
 
-    def _build_skill_context(self, goal: str, subtask: str, current_room_hint: str, memory_bundle: dict, goal_flag: bool):
-        selected_skills = self.skill_manager.select(goal, subtask, current_room_hint, memory_bundle, goal_flag)
-        return self.skill_manager.format(selected_skills)
+        for term in matched_terms:
+            positive_patterns = [
+                f'{term} visible',
+                f'visible {term}',
+                f'can see {term}',
+                f'can see a {term}',
+                f'can see the {term}',
+                f'see {term}',
+                f'see a {term}',
+                f'see the {term}',
+                f'found {term}',
+                f'found a {term}',
+                f'found the {term}',
+                f'{term} in sight',
+                f'{term} is visible',
+                f'{term} are visible',
+            ]
+            if any(pattern in text for pattern in positive_patterns):
+                return True
+        return False
 
-    def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str, obs: dict=None):
+    def detect_panorama_goal_hint(self, explorable_value, reason, goal: str):
+        if not isinstance(explorable_value, dict) or not isinstance(reason, dict):
+            return None
+
+        candidates = []
+        for angle, raw_score in explorable_value.items():
+            try:
+                score = float(raw_score)
+                angle_value = int(angle)
+            except (TypeError, ValueError):
+                continue
+            explanation = str(reason.get(str(angle), reason.get(angle, ''))).strip()
+            if score >= 9.0 or self._reason_has_positive_goal_evidence(explanation, goal):
+                candidates.append({
+                    'rotate_index': angle_value // 30,
+                    'angle': angle_value,
+                    'score': score,
+                    'reason': explanation,
+                })
+
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: (item['score'], item['angle']))
+
+    def maybe_trigger_room_skill(self, panoramic_image, direction_image, agent_state: habitat_sim.AgentState, goal: str, goal_rotate: int):
+        visible_mask = self._build_visible_space_mask(agent_state)
+        active_room = self.room_skill.get_room(self.room_search_skill.active_room_id())
+        if active_room is not None:
+            active_region = np.logical_and(
+                visible_mask,
+                cv2.dilate(
+                    active_room.mask.astype(np.uint8),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41)),
+                    iterations=1,
+                ).astype(bool),
+            )
+            active_region = active_region if np.any(active_region) else active_room.mask.copy()
+            logging_data = {
+                'ROOM_TRIGGER_EVENT': 'reuse_active_survey',
+                'ROOM_TRIGGER_ANGLE': str(int(goal_rotate * 30)),
+                'ROOM_TRIGGER_PIXELS': int(active_region.sum()),
+                'ROOM_PROMPT': 'SKIPPED_ACTIVE_SURVEY_ROOM_REQUERY',
+                'ROOM_RESPONSE': f"Reuse room R{active_room.room_id} during active survey",
+                'ROOM_SKILL_STATE': str({
+                    'room_id': active_room.room_id,
+                    'confirmed_type': active_room.confirmed_type,
+                    'confidence': round(active_room.confidence, 3),
+                    'top_objects': active_room.top_objects(),
+                }),
+            }
+            return active_room, logging_data, active_region
+
+        direction_angle = str(int(goal_rotate * 30))
+        trigger_mask, raw_pixels = self._build_direction_trigger_mask(direction_angle)
+        trigger_pixels = int(trigger_mask.sum())
+        trigger_ratio = trigger_pixels / raw_pixels if raw_pixels > 0 else 0.0
+        min_pixels = int(self.cfg.get('room_trigger_min_pixels', 1600))
+        min_ratio = float(self.cfg.get('room_trigger_min_ratio', 0.18))
+
+        if trigger_pixels < min_pixels or trigger_ratio < min_ratio:
+            logging_data = {
+                'ROOM_TRIGGER_EVENT': 'below_threshold',
+                'ROOM_TRIGGER_ANGLE': direction_angle,
+                'ROOM_TRIGGER_PIXELS': trigger_pixels,
+                'ROOM_TRIGGER_RATIO': round(trigger_ratio, 3),
+                'ROOM_PROMPT': 'SKIPPED_NO_NEW_SPACE_TRIGGER',
+                'ROOM_RESPONSE': 'No room classification query at this step.',
+                'ROOM_SKILL_STATE': 'NONE',
+            }
+            return None, logging_data, None
+
+        agent_coords = self._global_to_grid(agent_state.position)
+        room_image = self._compose_room_trigger_image(panoramic_image, direction_image, direction_angle)
+        room_prompt, room_response, parsed = self._room_module(room_image, 'New forward unexplored space detected.', goal, direction_angle)
+        room_state = self.room_skill.apply_observation(
+            None,
+            trigger_mask,
+            agent_coords,
+            parsed,
+            self.step_ndx,
+        )
+        logging_data = {
+            'ROOM_TRIGGER_EVENT': 'new_space_detected',
+            'ROOM_TRIGGER_ANGLE': direction_angle,
+            'ROOM_TRIGGER_PIXELS': trigger_pixels,
+            'ROOM_TRIGGER_RATIO': round(trigger_ratio, 3),
+            'ROOM_PROMPT': room_prompt,
+            'ROOM_RESPONSE': room_response,
+            'ROOM_SKILL_STATE': str({
+                'room_id': room_state.room_id,
+                'current_room_type': room_state.current_room_type,
+                'confirmed_type': room_state.confirmed_type,
+                'confidence': round(room_state.confidence, 3),
+                'observation_count': len(room_state.observations),
+                'top_objects': room_state.top_objects(),
+                'room_relevance': round(room_state.room_relevance, 2),
+                'object_relevance': round(room_state.object_relevance, 2),
+                'search_score': round(room_state.search_score, 2),
+                'search_mode_hint': room_state.search_mode_hint,
+                'aggregated_scores': {
+                    room_type: round(score, 2)
+                    for room_type, score in room_state.aggregated_scores.items()
+                    if score > 0
+                },
+            }),
+        }
+        return room_state, logging_data, trigger_mask
+
+    def draw_room_memory_map(self, agent_state: habitat_sim.AgentState=None, zoom: int=9):
+        agent_coords = self._global_to_grid(agent_state.position)
+        right = (agent_state.position[0] + zoom, 0, agent_state.position[2])
+        right_coords = self._global_to_grid(right)
+        delta = abs(agent_coords[0] - right_coords[0])
+        return self.room_skill.render(self._get_room_base_map(), agent_coords, self.step_ndx, delta)
+
+    def update_room_survey(self, room_state, current_mask, goal: str):
+        survey_snapshot = self.room_search_skill.update(room_state, current_mask, goal, self.step_ndx)
+        if survey_snapshot.should_expand_room and room_state is not None and current_mask is not None:
+            room_state = self.room_skill.expand_room(room_state.room_id, current_mask)
+            survey_snapshot.allowed_mask = room_state.mask.copy()
+
+        logging_data = self._format_survey_logging(survey_snapshot)
+        return room_state, survey_snapshot, logging_data
+
+    def cancel_room_survey(self, reason: str):
+        survey_snapshot = self.room_search_skill.cancel_active(reason)
+        logging_data = self._format_survey_logging(survey_snapshot)
+        return survey_snapshot, logging_data
+
+    @staticmethod
+    def _format_survey_logging(survey_snapshot):
+        logging_data = {
+            'ROOM_SURVEY_EVENT': survey_snapshot.event,
+            'ROOM_SURVEY_ACTIVE': str(survey_snapshot.active),
+            'ROOM_SURVEY_ROOM': survey_snapshot.room_type,
+            'ROOM_SURVEY_MODE': survey_snapshot.survey_mode,
+            'ROOM_SURVEY_STEPS': survey_snapshot.steps_used,
+            'ROOM_SURVEY_MAX_STEPS': survey_snapshot.max_steps_budget,
+            'ROOM_SURVEY_SCORE': survey_snapshot.total_score,
+            'ROOM_SURVEY_ROOM_SCORE': survey_snapshot.room_score,
+            'ROOM_SURVEY_OBJECT_SCORE': survey_snapshot.object_score,
+            'ROOM_SURVEY_FEEDBACK': survey_snapshot.feedback,
+            'ROOM_SURVEY_MEMORY': survey_snapshot.memory_summary,
+            'ROOM_SURVEY_FINISH_REASON': survey_snapshot.finish_reason,
+        }
+        return logging_data
+
+    def draw_room_survey_map(self, agent_state: habitat_sim.AgentState=None, zoom: int=9):
+        agent_coords = self._global_to_grid(agent_state.position)
+        right = (agent_state.position[0] + zoom, 0, agent_state.position[2])
+        right_coords = self._global_to_grid(right)
+        delta = abs(agent_coords[0] - right_coords[0])
+        return self.room_search_skill.render(self._get_room_base_map(), agent_coords, self.step_ndx, delta)
+
+    def _filter_actions_to_room(self, a_final: list, agent_state: habitat_sim.AgentState, allowed_mask: np.ndarray):
+        if allowed_mask is None or not np.any(allowed_mask):
+            return a_final
+
+        dilated = cv2.dilate(
+            allowed_mask.astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)),
+            iterations=1,
+        ).astype(bool)
+        filtered = []
+        for mag, theta in a_final:
+            cart = [self.e_i_scaling * mag * np.sin(theta), 0, -self.e_i_scaling * mag * np.cos(theta)]
+            global_coords = local_to_global(agent_state.position, agent_state.rotation, cart)
+            grid_coords = self._global_to_grid(global_coords)
+            if (
+                0 <= grid_coords[1] < dilated.shape[0]
+                and 0 <= grid_coords[0] < dilated.shape[1]
+                and dilated[grid_coords[1], grid_coords[0]]
+            ):
+                filtered.append((mag, theta))
+        return filtered if filtered else a_final
+
+    def _prompting(self, goal, a_final: list, images: dict, step_metadata: dict, subtask: str):
         """
         Prompting component of BASEV2. Constructs the textual prompt and calls the action model.
         Parses the response for the chosen action number.
         """
         prompt_type = 'action'
         action_prompt = self._construct_prompt(goal, prompt_type, subtask, num_actions=len(a_final))
-        current_room_hint = self._extract_room_hint(obs.get('goal_reason', '')) if obs is not None else 'unknown'
-        retrieved = self._retrieve_memories(goal, current_room_hint, topk=self.cfg.get('memory_topk', 3))
-        memory_context = self._format_memory_context(retrieved)
-        skill_context = self._build_skill_context(
-            goal,
-            subtask,
-            current_room_hint,
-            retrieved,
-            bool(obs.get('goal_flag', False)) if obs is not None else False
-        )
-        memory_summary = self._summarize_memory_statistics(goal)
-        if memory_context != 'NONE':
-            action_prompt = action_prompt + "\n\n" + memory_context
-        if memory_summary != 'NONE':
-            action_prompt = action_prompt + "\n\n" + memory_summary
-        if skill_context != 'NONE':
-            action_prompt = action_prompt + "\n\n" + skill_context
 
         prompt_images = [images['color_sensor']]
         if 'goal_image' in images:
@@ -1336,9 +1484,6 @@ class WMNavAgent(VLMNavAgent):
             step_metadata['success'] = 0
         finally:
             logging_data['ACTION_NUMBER'] = step_metadata.get('action_number')
-            logging_data['MEMORY_RETRIEVAL'] = memory_context
-            logging_data['MEMORY_SUMMARY'] = memory_summary
-            logging_data['ACTION_SKILLS'] = skill_context
             logging_data['ACTION_PROMPT'] = action_prompt
             logging_data['ACTION_RESPONSE'] = response
 
@@ -1358,19 +1503,10 @@ class WMNavAgent(VLMNavAgent):
         return number, location_response
 
     def _get_goal_position(self, action_goal, idx, agent_state):
-        selected_key = None
         for key, value in action_goal.items():
             if value == idx:
-                selected_key = key
+                r, theta = key
                 break
-
-        if selected_key is None:
-            logging.warning(
-                f'Goal locator selected action {idx}, but projected goal candidates were {sorted(action_goal.values())}'
-            )
-            return None, None
-
-        r, theta = selected_key
 
         agent_coords = self._global_to_grid(agent_state.position)
 
@@ -1398,18 +1534,12 @@ class WMNavAgent(VLMNavAgent):
         a_final, images, step_metadata, a_goal, candidate_images = self._run_threads(obs, [obs['color_sensor']], goal)
 
         goal_image = candidate_images['color_sensor'].copy()
-        goal_number = None
-        location_response = 'NONE'
         if a_goal is not None:
             goal_number, location_response = self._goal_module(goal_image, a_goal, goal)
             images['goal_image'] = goal_image
             if goal_number is not None and goal_number != 0:
                 goal_position, self.goal_mask = self._get_goal_position(a_goal, goal_number, agent_state)  # get goal position and update goal mask
-                if goal_position is not None:
-                    self.goal_position.append(goal_position)
-                else:
-                    logging.warning(f'Ignoring invalid goal locator choice {goal_number} at step {self.step_ndx}')
-                    goal_number = 0
+                self.goal_position.append(goal_position)
 
         step_metadata['object'] = goal
 
@@ -1417,18 +1547,16 @@ class WMNavAgent(VLMNavAgent):
         if step_metadata['called_stopping']:
             step_metadata['action_number'] = -1
             agent_action = PolarAction.stop
-            logging_data = {'STEP_MODE': 'stop', 'MEMORY_RETRIEVAL': 'NONE', 'ACTION_PROMPT': 'NONE', 'ACTION_RESPONSE': 'NONE'}
+            logging_data = {}
         else:
             if a_goal is not None and goal_number is not None and goal_number != 0:
-                logging_data = {'STEP_MODE': 'locator', 'MEMORY_RETRIEVAL': 'NONE', 'ACTION_PROMPT': 'NONE', 'ACTION_RESPONSE': 'NONE'}
+                logging_data = {}
                 logging_data['ACTION_NUMBER'] = int(goal_number)
                 step_metadata['action_number'] = goal_number
                 a_final = a_goal
             else:
-                step_metadata, logging_data, _ = self._prompting(goal, a_final, images, step_metadata, obs['subtask'], obs=obs)
-                logging_data['STEP_MODE'] = 'action'
+                step_metadata, logging_data, _ = self._prompting(goal, a_final, images, step_metadata, obs['subtask'])
             agent_action = self._action_number_to_polar(step_metadata['action_number'], list(a_final))
-            self._maybe_add_memory(obs, step_metadata.get('action_number'))
         if a_goal is not None:
             logging_data['LOCATOR_RESPONSE'] = location_response
         metadata = {
@@ -1465,24 +1593,9 @@ class WMNavAgent(VLMNavAgent):
     def _planning_module(self, planning_image: list[np.array], previous_subtask, goal_reason: str, goal):
         """Determines if the agent should stop."""
         planning_prompt = self._construct_prompt(goal, 'planning', previous_subtask, goal_reason)
-        current_room_hint = self._extract_room_hint(goal_reason)
-        retrieved = self._retrieve_memories(goal, current_room_hint, topk=self.cfg.get('memory_topk', 3))
-        memory_context = self._format_memory_context(retrieved)
-        skill_context = self._build_skill_context(goal, previous_subtask, current_room_hint, retrieved, False)
-        memory_summary = self._summarize_memory_statistics(goal)
-        if memory_context != 'NONE':
-            planning_prompt = planning_prompt + "\n\n" + memory_context
-        if memory_summary != 'NONE':
-            planning_prompt = planning_prompt + "\n\n" + memory_summary
-        if skill_context != 'NONE':
-            planning_prompt = planning_prompt + "\n\n" + skill_context
         planning_response = self.PlanVLM.call([planning_image], planning_prompt)
         planning_response = planning_response.replace('false', 'False').replace('true', 'True')
         dct = self._eval_response(planning_response)
-        if isinstance(dct, dict):
-            dct['_memory_context'] = memory_context
-            dct['_memory_summary'] = memory_summary
-            dct['_skill_context'] = skill_context
 
         return dct
 
@@ -1610,7 +1723,7 @@ class WMNavAgent(VLMNavAgent):
             print('response:', response)
             goal_flag, subtask = False, '{}'
 
-        return goal_flag, subtask, response.get('_memory_context', 'NONE'), response.get('_memory_summary', 'NONE'), response.get('_skill_context', 'NONE')
+        return goal_flag, subtask
 
     def _construct_prompt(self, goal: str, prompt_type:str, subtask: str='{}', reason: str='{}', num_actions: int=0):
         if prompt_type == 'goal':
@@ -1632,6 +1745,37 @@ class WMNavAgent(VLMNavAgent):
             "For each direction, provide an explanation for your assigned score. Format your answer in the json {'30': {'Score': <The score(from 0 to 10) of angle 30>, 'Explanation': <An explanation for your assigned score.>}, '90': {...}, '150': {...}, '210': {...}, '270': {...}, '330': {...}}. "
             "Answer Example: {'30': {'Score': 0, 'Explanation': 'Dead end with a recliner. No sign of a bed or any other room.'}, '90': {'Score': 2, 'Explanation': 'Dining area. It is possible there is a doorway leading to other rooms, but bedrooms are less likely to be directly adjacent to dining areas.'}, ..., '330': {'Score': 2, 'Explanation': 'Living room area with a recliner.  Similar to 270, there is a possibility of other rooms, but no strong indication of a bedroom.'}}")
             return evaluator_prompt
+        if prompt_type == 'room':
+            room_types = ", ".join(ROOM_TYPE_ORDER)
+            room_prompt = (
+            "The image has two parts captured at the same step. "
+            "The TOP part is the current panoramic context around the agent. "
+            "The BOTTOM part is the selected forward-view region that the agent is most likely to move into next. "
+            f"Target object for navigation is {goal.upper()}. "
+            f"Extra context: {reason} "
+            "Your task is to reason about BOTH the current room and the forward reachable region, but the decision about quick search must focus on the FORWARD region, not only the current room. "
+            "Please follow these rules carefully: "
+            "(1) Infer the current room type from the panoramic context. "
+            "(2) Infer the room or space type of the forward reachable region from the bottom image, using the top image only as supporting context. "
+            "(3) If the forward region looks like a hallway, doorway, entry transition, or partially visible new room, describe that honestly instead of forcing a normal room type. "
+            "(4) List object categories separately for the current room and the forward region. "
+            "(5) Estimate whether the forward region is worth a quick search for the target object. "
+            f"Valid room types are: {room_types}. "
+            "Format your answer as the json "
+            "{'current_room_type': <best current room type>, "
+            "'frontier_room_type': <best type for the forward region>, "
+            "'frontier_room_scores': {'living_room': <0-10>, 'bedroom': <0-10>, 'kitchen': <0-10>, 'dining_room': <0-10>, 'bathroom': <0-10>, 'hallway': <0-10>, 'office': <0-10>, 'laundry_room': <0-10>, 'entryway': <0-10>, 'storage': <0-10>, 'other': <0-10>}, "
+            "'objects_in_current_room': [<unique object categories in the current room>], "
+            "'objects_in_frontier': [<unique object categories in the forward region>], "
+            "'frontier_room_relevance': <0-10>, "
+            "'frontier_object_relevance': <0-10>, "
+            "'frontier_search_score': <0-10>, "
+            "'frontier_search_mode': <skip/glance/standard/focused>, "
+            "'confidence': <0-1>, "
+            "'reason': <short explanation>}. "
+            "Answer Example: {'current_room_type': 'living_room', 'frontier_room_type': 'hallway', 'frontier_room_scores': {'living_room': 1, 'bedroom': 2, 'kitchen': 0, 'dining_room': 0, 'bathroom': 3, 'hallway': 8, 'office': 0, 'laundry_room': 0, 'entryway': 4, 'storage': 0, 'other': 1}, 'objects_in_current_room': ['sofa', 'coffee_table', 'tv_stand'], 'objects_in_frontier': ['open_door', 'hallway'], 'frontier_room_relevance': 4, 'frontier_object_relevance': 2, 'frontier_search_score': 5, 'frontier_search_mode': 'glance', 'confidence': 0.71, 'reason': 'The agent is currently in a living room, while the selected forward region looks like a hallway leading to a new area that is worth a brief search.'}"
+            )
+            return room_prompt
         if prompt_type == 'planning':
             if reason != '' and subtask != '{}':
                 planning_prompt = (f"The agent has been tasked with navigating to a {goal.upper()}. The agent has sent you the following elements:"
@@ -1672,4 +1816,4 @@ class WMNavAgent(VLMNavAgent):
                 )
             return action_prompt
 
-        raise ValueError('Prompt type must be goal, predicting, planning, or action')
+        raise ValueError('Prompt type must be goal, predicting, room, planning, or action')

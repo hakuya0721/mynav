@@ -141,72 +141,10 @@ class Env:
             episode_ndx (int): The index of the episode to initialize.
         """
         self.step = 0
-        self.episode_ndx = episode_ndx
         self.init_pos = None
         self.df = pd.DataFrame({})
         self.agent_distance_traveled = 0
         self.prev_agent_position = None
-        self.episode_trace = []
-
-    @staticmethod
-    def _stringify_summary_value(value):
-        if isinstance(value, np.ndarray):
-            return np.array2string(value, precision=4, separator=', ')
-        if isinstance(value, (list, tuple, dict)):
-            return str(value)
-        return str(value)
-
-    def _record_episode_trace(self, step_metadata: dict, logging_data: dict):
-        trace_item = {
-            'step': int(self.step),
-            'step_metadata': {k: self._stringify_summary_value(v) for k, v in step_metadata.items()},
-            'logging_data': {k: self._stringify_summary_value(v) for k, v in logging_data.items()},
-        }
-        self.episode_trace.append(trace_item)
-
-    def _write_episode_summary(self):
-        summary_dir = os.path.join(
-            os.environ.get("LOG_DIR"),
-            'episode_summaries'
-        )
-        os.makedirs(summary_dir, exist_ok=True)
-        summary_path = os.path.join(summary_dir, f'{self.episode_ndx}.txt')
-
-        final_row = self.df.iloc[-1].to_dict() if len(self.df) > 0 else {}
-        lines = [
-            f"EPISODE {self.episode_ndx}",
-            f"RUN_NAME: {self.curr_run_name}",
-            f"GOAL: {self.current_episode.get('object', 'unknown') if hasattr(self, 'current_episode') else 'unknown'}",
-            f"SCENE: {self.simWrapper.scene_id if self.simWrapper is not None else 'unknown'}",
-            f"TOTAL_STEPS: {len(self.episode_trace)}",
-            f"GOAL_REACHED: {self.wandb_log_data.get('goal_reached', False)}",
-            f"SPL: {self.wandb_log_data.get('spl', 0)}",
-            f"AGENT_DISTANCE_TRAVELED: {self.agent_distance_traveled}",
-            f"FINAL_FINISH_STATUS: {self._stringify_summary_value(final_row.get('finish_status', 'unknown'))}",
-            f"FINAL_DISTANCE_TO_GOAL: {self._stringify_summary_value(final_row.get('distance_to_goal', 'unknown'))}",
-            f"FINAL_ACTION_NUMBER: {self._stringify_summary_value(final_row.get('action_number', 'unknown'))}",
-            "",
-            "STEP_BY_STEP_TRACE",
-            "=" * 80,
-        ]
-
-        for trace in self.episode_trace:
-            lines.append(f"STEP {trace['step']}")
-            lines.append("- Step Metadata")
-            for key, value in trace['step_metadata'].items():
-                lines.append(f"  {key}: {value}")
-            lines.append("- Model Logs")
-            for key, value in trace['logging_data'].items():
-                lines.append(f"  {key}:")
-                value_lines = str(value).splitlines() or [""]
-                for value_line in value_lines:
-                    lines.append(f"    {value_line}")
-            lines.append("-" * 80)
-
-        with open(summary_path, 'w', encoding='utf-8') as file:
-            file.write('\n'.join(lines))
-
-        return summary_path
 
     def _step_env(self, obs: dict):
         """
@@ -232,7 +170,6 @@ class Env:
         Sends a request to the aggregator server if parallel is set to True.
         """
         self.df.to_pickle(os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/df_results.pkl'))
-        summary_path = self._write_episode_summary()
         self.simWrapper.reset()
         self.agent.reset()
         if self.cfg['parallel']:
@@ -249,7 +186,6 @@ class Env:
                 logging.error(e)
 
         logging.info(f"Success: {self.wandb_log_data['goal_reached']}")
-        logging.info(f"Episode summary saved to {summary_path}")
         logging.info('\n===================RUN COMPLETE===================\n')
         if self.cfg['log_freq'] == 1:
             create_gif(
@@ -270,7 +206,6 @@ class Env:
             logging_data (dict): General logging data.
         """
         self.df = pd.concat([self.df, pd.DataFrame([step_metadata])], ignore_index=True)
-        self._record_episode_trace(step_metadata, logging_data)
 
         if self.step % self.cfg['log_freq'] == 0 or step_metadata['success'] == 0:
             path = os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/step{self.step}')
@@ -432,13 +367,70 @@ class WMNavEnv(Env):
             episode_images.append((obs['color_sensor'].copy())[:, :, :3])
         nav_map = self.agent.generate_voxel(obs['agent_state'])
         panoramic_image, explorable_value, reason = self.agent.make_curiosity_value(episode_images[-12:], self.current_episode['object'])
-        goal_rotate, goal_reason = self.agent.update_curiosity_value(explorable_value, reason)
-
-        direction_image = episode_images[-12:][goal_rotate]
-        goal_flag, subtask, planning_memory, planning_memory_summary, planning_skills = self.agent.make_plan(
-            direction_image, self.previous_subtask, goal_reason, self.current_episode['object']
+        navigation_goal_rotate, goal_reason = self.agent.update_curiosity_value(explorable_value, reason)
+        goal_hint = self.agent.detect_panorama_goal_hint(
+            explorable_value,
+            reason,
+            self.current_episode['object'],
         )
-        self.previous_subtask = subtask # update last subtask
+
+        if goal_hint is not None:
+            goal_rotate = goal_hint['rotate_index']
+            direction_image = episode_images[-12:][goal_rotate]
+            goal_flag = True
+            planned_subtask = 'VISIBLE_GOAL_IN_PANORAMA'
+            subtask = f"Go to the {self.current_episode['object']}"
+            room_state = None
+            current_room_mask = None
+            room_logging = {
+                'ROOM_TRIGGER_EVENT': 'suppressed_by_goal_hint',
+                'ROOM_TRIGGER_ANGLE': str(goal_hint['angle']),
+                'ROOM_TRIGGER_PIXELS': 0,
+                'ROOM_TRIGGER_RATIO': 0.0,
+                'ROOM_PROMPT': 'SKIPPED_PANORAMA_GOAL_HINT',
+                'ROOM_RESPONSE': goal_hint['reason'],
+                'ROOM_SKILL_STATE': 'NONE',
+            }
+            if self.agent.room_search_skill.active_room_id() is not None:
+                survey_snapshot, survey_logging = self.agent.cancel_room_survey(
+                    'visible goal evidence appeared in the panorama',
+                )
+            else:
+                _, survey_snapshot, survey_logging = self.agent.update_room_survey(
+                    None,
+                    None,
+                    self.current_episode['object'],
+                )
+        else:
+            direction_image = episode_images[-12:][navigation_goal_rotate]
+            room_state, room_logging, current_room_mask = self.agent.maybe_trigger_room_skill(
+                panoramic_image,
+                direction_image,
+                obs['agent_state'],
+                self.current_episode['object'],
+                navigation_goal_rotate,
+            )
+            room_state, survey_snapshot, survey_logging = self.agent.update_room_survey(
+                room_state,
+                current_room_mask,
+                self.current_episode['object'],
+            )
+            if survey_snapshot.active and survey_snapshot.allowed_mask is not None:
+                goal_rotate = self.agent.choose_survey_goal_rotate(
+                    obs['agent_state'],
+                    survey_snapshot.allowed_mask,
+                    navigation_goal_rotate,
+                )
+                direction_image = episode_images[-12:][goal_rotate]
+                goal_flag = False
+                planned_subtask = 'SKIPPED_DURING_SURVEY'
+                subtask = survey_snapshot.subtask_override if survey_snapshot.subtask_override is not None else 'Survey current frontier'
+            else:
+                goal_rotate = navigation_goal_rotate
+                direction_image = episode_images[-12:][goal_rotate]
+                goal_flag, planned_subtask = self.agent.make_plan(direction_image, self.previous_subtask, goal_reason, self.current_episode['object'])
+                self.previous_subtask = planned_subtask # update last subtask
+                subtask = planned_subtask
         #  转向目标方向
         for j in range(min(11 - goal_rotate, 1 + goal_rotate)):
             if goal_rotate <= 6:
@@ -447,25 +439,46 @@ class WMNavEnv(Env):
                 obs = self.simWrapper.step(loop_action_counterclock)
 
         cvalue_map = self.agent.draw_cvalue_map(obs['agent_state'])
+        room_memory_map = self.agent.draw_room_memory_map(obs['agent_state'])
+        room_survey_map = self.agent.draw_room_survey_map(obs['agent_state'])
 
         super()._step_env(obs)
         obs['goal'] = self.current_episode['object']  # 目标的类别，最短距离，目标位置，所有可到点
         obs['subtask'] = subtask  # 子目标
         obs['goal_flag'] = goal_flag  # 是否发现目标
-        obs['goal_reason'] = goal_reason
+        obs['room_survey_active'] = survey_snapshot.active
+        obs['room_survey_allowed_mask'] = survey_snapshot.allowed_mask
         agent_state = obs['agent_state']
         self.agent_distance_traveled += np.linalg.norm(agent_state.position - self.prev_agent_position)
         self.prev_agent_position = agent_state.position
         agent_action, metadata = self.agent.step(obs)  # 整个模型前向运行一次，返回动作和结果
         step_metadata = metadata['step_metadata']
-        metadata['logging_data']['EVALUATOR_RESPONSE'] = str({'goal_rotate':goal_rotate*30, 'explorable_value': explorable_value, 'reason': reason})
+        step_metadata['room_id'] = room_state.room_id if room_state is not None else -1
+        step_metadata['room_type'] = room_state.confirmed_type if room_state is not None else 'none'
+        step_metadata['room_confidence'] = round(room_state.confidence, 3) if room_state is not None else 0.0
+        step_metadata['room_survey_active'] = survey_snapshot.active
+        step_metadata['room_survey_mode'] = survey_snapshot.survey_mode
+        step_metadata['room_survey_steps'] = survey_snapshot.steps_used
+        step_metadata['room_survey_max_steps'] = survey_snapshot.max_steps_budget
+        step_metadata['room_survey_score'] = survey_snapshot.total_score
+        metadata['logging_data']['EVALUATOR_RESPONSE'] = str({
+            'navigation_goal_rotate': navigation_goal_rotate * 30,
+            'effective_goal_rotate': goal_rotate * 30,
+            'panorama_goal_hint': goal_hint,
+            'explorable_value': explorable_value,
+            'reason': reason,
+        })
         metadata['logging_data']['PLANNING_RESPONSE'] = str({
             'goal_flag': goal_flag,
-            'subtask': subtask,
-            'planning_memory': planning_memory,
-            'planning_memory_summary': planning_memory_summary,
-            'planning_skills': planning_skills,
+            'planned_subtask': planned_subtask,
+            'effective_subtask': subtask,
+            'navigation_goal_rotate': navigation_goal_rotate * 30,
+            'effective_goal_rotate': goal_rotate * 30,
+            'survey_override': survey_snapshot.active,
+            'panorama_goal_hint': goal_hint,
         })
+        metadata['logging_data'].update(room_logging)
+        metadata['logging_data'].update(survey_logging)
         logging_data = metadata['logging_data']
 
         images = metadata['images']
@@ -488,7 +501,9 @@ class WMNavEnv(Env):
         planner_images = {'panoramic': panoramic_image,
                           'color_origin': color_origin,
                           'nav_map': nav_map,
-                          'cvalue_map': cvalue_map}
+                          'cvalue_map': cvalue_map,
+                          'room_memory_map': room_memory_map,
+                          'room_survey_map': room_survey_map}
         images.update(planner_images)  # 保存规划过程的图片
 
         metrics = self._calculate_metrics(agent_state, agent_action, self.current_episode['shortest_path'], self.cfg['max_steps'])
@@ -507,7 +522,6 @@ class WMNavEnv(Env):
         Sends a request to the aggregator server if parallel is set to True.
         """
         self.df.to_pickle(os.path.join(os.environ.get("LOG_DIR"), f'{self.outer_run_name}/{self.inner_run_name}/{self.curr_run_name}/df_results.pkl'))
-        summary_path = self._write_episode_summary()
         self.simWrapper.reset()
         self.agent.reset()
         if self.cfg['parallel']:
@@ -524,7 +538,6 @@ class WMNavEnv(Env):
                 logging.error(e)
 
         logging.info(f"Success: {self.wandb_log_data['goal_reached']}")
-        logging.info(f"Episode summary saved to {summary_path}")
         logging.info('\n===================RUN COMPLETE===================\n')
         if self.cfg['log_freq'] == 1:
             create_gif(
